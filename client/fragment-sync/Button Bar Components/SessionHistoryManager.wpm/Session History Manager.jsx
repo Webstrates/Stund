@@ -5,6 +5,7 @@ import { useTransientDOMState } from '#CoreHelpers .dom-store';
 import { useCookieState } from '#CoreHelpers .cookie-store';
 import { Dialog, DialogHeader, DialogToggleRow, Section } from '#Dialog .default';
 import { useSession, useSessionModel, resolveSchemaRefs } from '#SessionHistory .default';
+import { useStundUser } from '#StundUser .stund-user';
 
 
 const PROCESSOR_FRAGMENT_CONTAINER_ID = 'processor-fragments';
@@ -195,6 +196,89 @@ function HistoryServerField({
             </div>
         </div>
     );
+}
+
+function UserSettings({ sessionJoined, busy }) {
+    const [user, setUserName] = useStundUser();
+    const customName = user.isCustom ? user.displayName : '';
+    const [draftName, setDraftName] = useState(customName);
+    const inputFocusedRef = useRef(false);
+    const skipNextBlurCommitRef = useRef(false);
+    const disabled = sessionJoined || busy;
+
+    useEffect(() => {
+        if (!inputFocusedRef.current) {
+            setDraftName(customName);
+        }
+    }, [customName]);
+
+    // An empty name resets to the Webstrates user or the guest identity.
+    const commitName = (name) => {
+        const trimmedName = name.trim();
+        setDraftName(trimmedName);
+        if (trimmedName === customName) return;
+        setUserName(trimmedName).catch((error) => {
+            console.error('Failed to set the Stund user name:', error);
+        });
+    };
+
+    return <>
+        <div className="session-history-server-setting session-history-user-name-setting">
+            <label className="info-label" htmlFor="session-history-user-name-input">Display Name</label>
+            <div className="session-history-server-input-container">
+                <div className="session-history-user-name-row">
+                    <input
+                        id="session-history-user-name-input"
+                        className="session-history-server-input"
+                        type="text"
+                        value={draftName}
+                        placeholder={user.isCustom ? 'Your Name' : user.displayName}
+                        disabled={disabled}
+                        title={sessionJoined ? 'Disconnect From the Session to Change Your Name' : 'Display Name'}
+                        onFocus={() => {
+                            inputFocusedRef.current = true;
+                        }}
+                        onChange={(event) => {
+                            setDraftName(event.target.value);
+                        }}
+                        onBlur={() => {
+                            inputFocusedRef.current = false;
+                            if (skipNextBlurCommitRef.current) {
+                                skipNextBlurCommitRef.current = false;
+                                return;
+                            }
+                            commitName(draftName);
+                        }}
+                        onKeyDown={(event) => {
+                            if (event.key === 'Enter') {
+                                event.currentTarget.blur();
+                            } else if (event.key === 'Escape') {
+                                skipNextBlurCommitRef.current = true;
+                                setDraftName(customName);
+                                event.currentTarget.blur();
+                            }
+                        }}
+                    />
+                    <button
+                        type="button"
+                        className="dialog-action-button"
+                        disabled={disabled || !user.isCustom}
+                        title="Reset to Default Name"
+                        onClick={() => commitName('')}
+                    >
+                        Reset
+                    </button>
+                </div>
+                {sessionJoined && <span className="session-history-user-hint">Disconnect from the session to change your name.</span>}
+            </div>
+        </div>
+        <div className="session-info-row">
+            <span className="info-label">User ID</span>
+            <div className="session-id-details">
+                <span className="session-id">{user.userId}</span>
+            </div>
+        </div>
+    </>;
 }
 
 function ProcessorList() {
@@ -944,6 +1028,18 @@ export function Main() {
         <DialogHeader title="Activity Session" icon="history" onClose={() => setVisible(false)} />
 
         <Section
+            className="user-section"
+            title="Stund User"
+            color="#7e57c2"
+            collapsable
+            collapsedByDefault
+        >
+            <p className="section-description">Set the name shown on your canvas cursor, in chats and streams, and in session history. Without a name, your Webstrates user or a generated guest identity is used. The name is stored for your Webstrates user, or in this browser when not logged in. Access tokens belong to your user ID, so changing the display name requires generating a new access token.</p>
+
+            <UserSettings sessionJoined={sessionJoined} busy={busy} />
+        </Section>
+
+        <Section
             className="session-info-section"
             title="Session"
             color="#42a5f5"
@@ -992,7 +1088,7 @@ export function Main() {
                     className="dialog-action-button toggle-button"
                     onClick={createSession}
                     disabled={sessionJoined || busy || !hasAccessToken}
-                    title="Create and Join New Session"
+                    title={hasAccessToken ? 'Create and Join New Session' : 'Generate an Access Token First to Create a Session'}
                 >
                     Create and Join New Session
                 </button>
@@ -1000,7 +1096,7 @@ export function Main() {
                     className="dialog-action-button toggle-button"
                     onClick={joinSession}
                     disabled={sessionJoined || busy || !hasAccessToken || !sessionId}
-                    title="Join Existing Session"
+                    title={hasAccessToken ? 'Join Existing Session' : 'Generate an Access Token First to Join a Session'}
                 >
                     Join Existing Session
                 </button>
@@ -1061,12 +1157,37 @@ export function Main() {
         <Section
             className="events-section"
             title="Traces"
-            color="#78909c"
+            color="#26a69a"
             collapsable
         >
             <p className="section-description">Inspect or export traces collected by the current session. Display settings are local.</p>
 
             <EventList />
+        </Section>
+
+        <Section
+            className="help-section"
+            title="Help"
+            color="#9e9e9e"
+            collapsable
+            collapsedByDefault
+        >
+            <p className="section-description">How access tokens and activity sessions work together.</p>
+
+            <ol className="session-history-help-list">
+                <li>
+                    <strong>Choose Your Name First.</strong> Set your display name in the Stund User section before generating a token. The access token is issued for the user identity derived from this name, so it only works for that name. Changing the name later requires generating a new token.
+                </li>
+                <li>
+                    <strong>Generate the Access Token.</strong> Enter the password provided by your administrator in the Access Token field and select Generate Token. The password is only sent to the history server to log in; it is never stored. Only the resulting token is saved in this browser, per history server and user.
+                </li>
+                <li>
+                    <strong>Create or Join a Session.</strong> With a valid token you can create a new session or join the existing one. Tokens expire or can be rejected by the server; in that case, generate a new one. Use Replace or Remove to change or delete the saved token.
+                </li>
+                <li>
+                    <strong>More Reliable Connections.</strong> Joining a session with a token also activates the session's ICE servers (STUN/TURN). They are used for audio and video connections and make them more reliable, especially across restrictive networks and firewalls.
+                </li>
+            </ol>
         </Section>
     </Dialog>;
 }

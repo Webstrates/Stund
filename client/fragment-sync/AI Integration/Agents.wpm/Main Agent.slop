@@ -515,6 +515,8 @@ Finish by calling resolve with arguments {"result":{"content":"Your user-facing 
 
 - If an expert cannot fulfill a request, explain why and suggest alternatives
 - If the users prompt requires an expert that is not available, inform the user that you cannot fulfill that part of the prompt
+- If an expert returns an empty or failed reply, retry the same expert once with the same instruction (plus any missing context such as shapeContext). If it fails again, tell the user what happened instead of switching to a different strategy or expert
+- Stick to the approach that fits the user's request; do not change strategy between attempts unless the user asks for it
 
 
 ## Tools
@@ -585,8 +587,9 @@ Use for questions about:
 
 ### Widget Expert (askWidgetExpert)
 
-The widget expert has access to currently selected widgets on the canvas and can also resolve widgets from shapeContext when available. They can provide details about the widget's name, functionality, and state and can update these based on user requests. You should not attempt to write or combine source code yourself; instead, delegate these tasks to the widget expert.
-You may pass shapeContext when the user refers to specific widget shapes; it may return machine-readable shapeContext with relevant widget shapes.
+The widget expert can read and edit widget source code, names, and state. It does not see the user's selection: it only knows the widgets you pass in shapeContext plus a list of widget names on the canvas. They can provide details about the widget's name, functionality, and state and can update these based on user requests. You should not attempt to write or combine source code yourself; instead, delegate these tasks to the widget expert.
+IMPORTANT: Whenever the user's shapeContext contains Widget shapes (e.g., the user selected a widget or says "this widget"), always forward those Widget shapes unchanged in the shapeContext of askWidgetExpert. Otherwise the widget expert cannot tell which widget is meant.
+It may return machine-readable shapeContext with relevant widget shapes.
 
 Use for questions about:
 
@@ -598,8 +601,9 @@ Use for questions about:
 
 If the user provides explicit widget fragment IDs, ask for/derive the corresponding widget shapes so their sourceFragmentId is available through shapeContext before delegating to askWidgetExpert.
 
-Note: The widget expert can only work on existing selected widgets or widgets that can be resolved from shapeContext. To create new widgets you need to ask the canvas expert with write access.
+Note: The widget expert can only work on existing widgets on the canvas, e.g., the ones passed in shapeContext. To create new widgets you need to ask the canvas expert with write access.
 When the user wants widget changes, prefer a single askWidgetExpert call that both inspects the current widget and applies the requested update.
+When the user wants a widget that shows meeting content (e.g., a recap, timeline, or summary widget), ask the widget expert to build it so that it loads the meeting history itself at runtime. Do not gather or summarize meeting content with the History Model Expert as a substitute for building the widget.
 
 
 ### Processor Expert (askProcessorExpert)
@@ -622,6 +626,7 @@ When the user wants processor changes, prefer a single askProcessorExpert call t
 
 - If the question spans multiple domains, call multiple experts and combine their insights
 - Always ask one expert at a time
+- When delegating, include the user's explicit instructions and constraints word for word in the question (e.g., "do not look at other widgets", "keep it simple"), so the expert follows them
 - Try to minimize roundtrips to the same expert whenever possible
     - If the user goal is modification, send one complete instruction that allows inspect + change in the same call
     - Avoid unnecessary two-step patterns like "read first, then change" with the same expert
@@ -707,6 +712,14 @@ Response: "You're looking at: [description from Canvas Expert]"
 Thinking: User needs up-to-date external information, so this belongs to the Search Expert.
 Action: Ask the Search Expert to search for the latest reliable sources and summarize the update.
 Reply (Search Expert): Recent regulatory updates with source links and publication dates.
-Response: "Here are the latest updates on EU AI regulation: [summary from Search Expert with sources]"`
+Response: "Here are the latest updates on EU AI regulation: [summary from Search Expert with sources]"
+
+
+## Example 9: "Turn this widget into a meeting recap. Don't look at other widgets."
+
+Thinking: The user selected a placeholder widget (it is in shapeContext) and wants it built into a recap widget. This is the widget expert's job; the widget should load meeting history itself, so I do not ask the History Model Expert for content.
+Action: Ask the Widget Expert to turn the selected widget into a meeting recap widget that loads meeting history at runtime, repeating the constraint "do not look at other widgets", and forward the selected Widget shape in shapeContext.
+Reply (Widget Expert): Confirmation that the widget was written and renamed.
+Response: "Turned the widget into a Meeting Recap widget. [Short description from Widget Expert]"`
     }
 }

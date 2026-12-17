@@ -3,6 +3,7 @@ const { useState, useEffect, useRef, useCallback } = React;
 
 import { useDOMState } from '#CoreHelpers .dom-store';
 import { useGlobalEvents } from '#CoreHelpers .global-events';
+import { getStundUser } from '#StundUser .stund-user';
 import {
     AI_CHAT_DOM_STORE_KEY,
     AI_CHAT_ENTRY_EVENT,
@@ -493,11 +494,13 @@ export function useChatSession({
 
         setEntryImagePreviewsForEntry(userEntryId, imageContextForPrompt);
 
+        const stundUser = getStundUser();
         const userEntry = {
             id: userEntryId,
             type: 'user',
             content: text,
-            author: window.webstrate?.user?.userId || 'User',
+            author: stundUser.userId,
+            authorName: stundUser.displayName,
             timestamp: now.toLocaleTimeString(),
             timestampEpoch: now.getTime(),
             timestampIso: now.toISOString(),

@@ -4,6 +4,7 @@
         "#AIHelpers",
         "#CanvasHelpers",
         "#CoreHelpers",
+        "#StundUser",
         "#ModelManager",
         "webstrate-components-repos #wsc-icon-registry",
         "webstrate-components-repos #MaterialDesignOutlinedIcons",
@@ -14,5 +15,5 @@
         "webstrate-components-repos #WebstrateComponents_Tools"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }

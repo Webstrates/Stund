@@ -3,9 +3,11 @@ const { useMemo } = React;
 import { Tldraw, createTLStore, defaultShapeUtils } from 'tldraw';
 
 import { DynamicComponents } from '#CoreHelpers .dynamic-components';
+import { subscribeGlobalEvent } from '#CoreHelpers .global-events';
 import { uiOverrides, components, assetUrls } from '#App .editor-changes';
 import { useDOMSync } from '#App .dom-sync';
 import { WebstrateAssetStore } from '#App .webstrate-asset-store';
+import { getStundUser, STUND_USER_CHANGED_EVENT } from '#StundUser .stund-user';
 
 // Paste your tldraw license key here. Watermark visibility depends on the license type.
 const tldrawLicenseKey = '';
@@ -34,13 +36,15 @@ export function CanvasView({ shapeUtils, tools, counter }) {
             onMount={(editor) => {
                 window.tldrawEditor = editor;
 
-                const currentPreferences = editor.user.getUserPreferences();
-                const webstrateUserId = webstrate.user?.userId || '';
-                const isAuthenticated = Boolean(webstrateUserId && webstrateUserId !== 'anonymous:');
-                editor.user.updateUserPreferences({
-                    id: isAuthenticated ? webstrateUserId : currentPreferences.id,
-                    name: webstrate.user?.displayName || (isAuthenticated ? webstrateUserId : 'Anonymous')
-                });
+                const applyStundUser = () => {
+                    const stundUser = getStundUser();
+                    editor.user.updateUserPreferences({
+                        id: stundUser.userId,
+                        name: stundUser.displayName
+                    });
+                };
+                applyStundUser();
+                editor.disposables.add(subscribeGlobalEvent(STUND_USER_CHANGED_EVENT, applyStundUser));
 
                 setTimeout(() => {
                     editor.zoomToFit();

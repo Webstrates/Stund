@@ -8,7 +8,7 @@
     "description": "Import mapping for ESM modules.",
     "dependencies": [],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment data-type="text/markdown" name="README"># Import Mapping
 
@@ -56,7 +56,7 @@ if (webstrate.importMap) {
   "description": "Adds the Inter (v4.1) font and applies it as the default sans-serif font.",
   "dependencies": [],
   "assets": [],
-  "version": "0.1.0"
+  "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment auto data-type="text/css" name="Font Face">@import url('https://rsms.me/inter/inter.css');
 </code-fragment><code-fragment auto data-type="text/css" name="Configuration">:root {
@@ -82,7 +82,7 @@ body textarea {
     "description": "Adds the Material Symbols Outlined icon font.",
     "dependencies": [],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment auto data-type="text/css" name="Google Font">/* https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200 */
 
@@ -133,18 +133,30 @@ body .material-icons-outlined {
     "description": "Shared core helper utilities for app state and orchestration.",
     "dependencies": [],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment data-type="text/markdown" name="README"># Core Helpers
 
 ## Global Events
 
-`useGlobalEvents` provides lightweight app-wide publish/subscribe messaging between React components.
+Lightweight app-wide publish/subscribe messaging between modules and React components. All functions share a single event bus, so use them instead of custom `window.dispatchEvent` events.
 
-- Provider: wrap your app with `GlobalEventProvider` (already done in `Code/Core/App.wpm/App.jsx`)
-- Hook return value: `{ triggerEvent, subscribeEvent }`
-- `triggerEvent(eventName, data)`: emit an event
-- `subscribeEvent(eventName, callback)`: listen to an event, returns `unsubscribe`
+- Plain functions, usable anywhere (also outside React):
+    - `triggerGlobalEvent(eventName, data)`: emit an event
+    - `subscribeGlobalEvent(eventName, callback, options)`: listen to an event, returns `unsubscribe`
+- React hook: `useGlobalEvents()` returns `{ triggerEvent, subscribeEvent }`, which are the same functions
+- Subscribe options: `replayLatest` immediately calls the callback with the latest payload of the event, `consumeReplay` forgets that payload after replaying it
+- `GlobalEventProvider` is kept for compatibility (used in `Code/Core/App.wpm/App.jsx`); the hook also works without it
+
+### Usage outside React:
+
+```js
+import { triggerGlobalEvent, subscribeGlobalEvent } from '#CoreHelpers .global-events';
+
+const unsubscribe = subscribeGlobalEvent('my-event', (payload) => console.log(payload));
+triggerGlobalEvent('my-event', { ok: true });
+unsubscribe();
+```
 
 ### Minimal usage:
 
@@ -186,6 +198,9 @@ The app provides 4 persistence hooks with React `[value, setValue]` APIs.
 - Stores state in DOM under a `dom-store` node (`Map`, arrays, and primitive/object values supported)
 - Syncs updates across components through DOM mutations and across multiple clients
 - Use `useTransientDOMState` for non-persistent DOM state, which is not shared across clients and not persisted on reload
+- A hook without an `initialValue` binds to the key's element as soon as another component or client creates it
+- Writing a `Map` only adds, changes, or removes the entries that differ from the DOM. Entries absent from the written `Map` are still removed, so a page with an outdated `Map` can still delete entries other clients just added
+- For maps that several clients write at the same time, use `mutateDOMMap(key, { set, remove }, storeId = 'default')`. `set` is an iterable of `[key, value]` pairs and `remove` an iterable of keys. It changes only those entries, and `useDOMState` consumers pick up the change through their observers
 
 ### `useCookieState`
 
@@ -286,62 +301,84 @@ function ExampleWithComponent() {
     );
 }
 ```
-</code-fragment><code-fragment class="global-events" data-type="text/javascript+babel" name="Global Events">import React from 'react';
-const { useRef, useContext, createContext, useCallback, useMemo } = React;
+</code-fragment><code-fragment class="global-events" data-type="text/javascript+babel" module name="Global Events">import React from 'react';
+const { useContext, createContext } = React;
 
 
 
-// Send messages between components
-if (!window.GlobalEventContext) window.GlobalEventContext = createContext();
+// Shared event bus, kept on window so all importers and hot reloads use the same instance
+const bus = window.globalEventBus || (window.globalEventBus = {
+    listeners: new Map(),
+    latestPayloads: new Map()
+});
 
-export const GlobalEventProvider = ({ children }) => {
-    const eventsRef = useRef({});
-    const latestEventPayloadRef = useRef({});
 
-    const triggerEvent = useCallback((eventName, data) => {
-        latestEventPayloadRef.current[eventName] = data;
-        if (eventsRef.current[eventName]) {
-            eventsRef.current[eventName].forEach(callback => callback(data));
+
+/**
+ * Emits an event to all subscribers. Usable from React and non-React code.
+ */
+export const triggerGlobalEvent = (eventName, data) => {
+    bus.latestPayloads.set(eventName, data);
+    const callbacks = bus.listeners.get(eventName);
+    if (!callbacks) return;
+
+    // Copy so callbacks can unsubscribe while the event is dispatched
+    [...callbacks].forEach((callback) => {
+        try {
+            callback(data);
+        } catch (error) {
+            console.error(`Global event handler for "${eventName}" failed:`, error);
         }
-    }, []);
+    });
+};
 
-    const subscribeEvent = useCallback((eventName, callback, options = {}) => {
-        if (!eventsRef.current[eventName]) {
-            eventsRef.current[eventName] = [];
+/**
+ * Subscribes to an event and returns an unsubscribe function. Usable from React and non-React code.
+ * Options:
+ * - replayLatest: immediately call the callback with the latest payload of the event, if any
+ * - consumeReplay: forget the latest payload after replaying it
+ */
+export const subscribeGlobalEvent = (eventName, callback, options = {}) => {
+    if (!bus.listeners.has(eventName)) {
+        bus.listeners.set(eventName, new Set());
+    }
+    bus.listeners.get(eventName).add(callback);
+
+    if (options?.replayLatest && bus.latestPayloads.has(eventName)) {
+        callback(bus.latestPayloads.get(eventName));
+        if (options?.consumeReplay) {
+            bus.latestPayloads.delete(eventName);
         }
-        eventsRef.current[eventName].push(callback);
+    }
 
-        const shouldReplayLatest = Boolean(options?.replayLatest);
-        const shouldConsumeReplay = Boolean(options?.consumeReplay);
-        if (shouldReplayLatest && Object.prototype.hasOwnProperty.call(latestEventPayloadRef.current, eventName)) {
-            callback(latestEventPayloadRef.current[eventName]);
-            if (shouldConsumeReplay) {
-                delete latestEventPayloadRef.current[eventName];
-            }
+    return () => {
+        const callbacks = bus.listeners.get(eventName);
+        if (!callbacks) return;
+        callbacks.delete(callback);
+        if (callbacks.size === 0) {
+            bus.listeners.delete(eventName);
         }
-
-        // Return unsubscribe function
-        return () => {
-            eventsRef.current[eventName] = eventsRef.current[eventName].filter(cb => cb !== callback);
-        };
-    }, []);
-
-    // Memoize context value to avoid unnecessary rerenders
-    const value = useMemo(() => ({
-        triggerEvent,
-        subscribeEvent,
-    }), [triggerEvent, subscribeEvent]);
-
-    return (
-        &lt;GlobalEventContext.Provider value={value}>
-            {children}
-        &lt;/GlobalEventContext.Provider>
-    );
+    };
 };
 
 
-export const useGlobalEvents = () => useContext(GlobalEventContext);
-</code-fragment><code-fragment class="dynamic-components" data-type="text/javascript+babel" name="Dynamic Components">import React from 'react';
+
+const globalEventsValue = Object.freeze({
+    triggerEvent: triggerGlobalEvent,
+    subscribeEvent: subscribeGlobalEvent
+});
+
+if (!window.GlobalEventContext) window.GlobalEventContext = createContext(globalEventsValue);
+
+// Kept for compatibility; the hook works without the provider as well
+export const GlobalEventProvider = ({ children }) => (
+    &lt;GlobalEventContext.Provider value={globalEventsValue}>
+        {children}
+    &lt;/GlobalEventContext.Provider>
+);
+
+export const useGlobalEvents = () => useContext(GlobalEventContext) || globalEventsValue;
+</code-fragment><code-fragment class="dynamic-components" data-type="text/javascript+babel" module name="Dynamic Components">import React from 'react';
 const { useEffect, useState, useRef } = React;
 import { ErrorBoundary } from 'react-error-boundary';
 
@@ -592,7 +629,7 @@ export const setFragmentState = (value, fragmentSelector) => {
 
     writeFragmentValue(fragment, value);
 };
-</code-fragment><code-fragment class="dom-store" data-type="text/javascript+babel" name="DOM Store">import React from 'react';
+</code-fragment><code-fragment class="dom-store" data-type="text/javascript+babel" module name="DOM Store">import React from 'react';
 const { useEffect, useState, useCallback, useRef } = React;
 import {
     safeJsonParse as parseJsonValue,
@@ -733,18 +770,91 @@ const writeMapToDOM = (store, key, value, persistent) => {
         store.appendChild(mapContainer);
     }
 
-    mapContainer.innerHTML = '';
-
+    // Touch only the entries that change: a full rewrite would delete entries
+    // other clients added after this page last read the map, for everyone.
+    const wanted = new Map();
     value.forEach((val, mapKey) => {
-        const entryElement = document.createElement('dom-entry');
-        entryElement.setAttribute('data-map-entry', '');
-        entryElement.setAttribute('data-entry-key', stringifyJsonValue(mapKey, String(mapKey)));
-        if (persistent) {
-            WPMv2.stripProtection(entryElement);
-        }
-        writeElementValue(entryElement, stringifyJsonValue(val, String(val)));
-        mapContainer.appendChild(entryElement);
+        wanted.set(stringifyJsonValue(mapKey, String(mapKey)), stringifyJsonValue(val, String(val)));
     });
+
+    const existing = new Map();
+    Array.from(mapContainer.children).forEach((entryElement) => {
+        existing.set(entryElement.getAttribute('data-entry-key'), entryElement);
+    });
+
+    for (const [serializedKey, serializedValue] of wanted.entries()) {
+        let entryElement = existing.get(serializedKey);
+        if (!entryElement) {
+            entryElement = createMapEntryElement(serializedKey, persistent);
+            existing.set(serializedKey, entryElement);
+            mapContainer.appendChild(entryElement);
+        }
+        if (readElementValue(entryElement) !== serializedValue) {
+            writeElementValue(entryElement, serializedValue);
+        }
+    }
+
+    for (const [serializedKey, entryElement] of existing.entries()) {
+        if (!wanted.has(serializedKey) && entryElement.parentElement === mapContainer) {
+            mapContainer.removeChild(entryElement);
+        }
+    }
+
+    return mapContainer;
+};
+
+const createMapEntryElement = (serializedKey, persistent) => {
+    const entryElement = document.createElement('dom-entry');
+    entryElement.setAttribute('data-map-entry', '');
+    entryElement.setAttribute('data-entry-key', serializedKey);
+    if (persistent) {
+        WPMv2.stripProtection(entryElement);
+    }
+    return entryElement;
+};
+
+// Upsert (`set`: iterable of [key, value]) and remove (`remove`: iterable of
+// keys) single entries without touching the rest of the shared map.
+const writeDOMMapEntries = (store, key, { set = [], remove = [] }, persistent) => {
+    const entriesToSet = Array.from(set);
+    let mapContainer = store.querySelector(`[data-map-key="${key}"]`);
+    if (!mapContainer) {
+        if (entriesToSet.length === 0) return null;
+        mapContainer = document.createElement('dom-map');
+        mapContainer.setAttribute('data-map-key', key);
+        if (persistent) {
+            WPMv2.stripProtection(mapContainer);
+        }
+        store.appendChild(mapContainer);
+    }
+
+    const existing = new Map();
+    Array.from(mapContainer.children).forEach((entryElement) => {
+        existing.set(entryElement.getAttribute('data-entry-key'), entryElement);
+    });
+
+    for (const mapKey of remove) {
+        const serializedKey = stringifyJsonValue(mapKey, String(mapKey));
+        const entryElement = existing.get(serializedKey);
+        if (entryElement && entryElement.parentElement === mapContainer) {
+            mapContainer.removeChild(entryElement);
+            existing.delete(serializedKey);
+        }
+    }
+
+    for (const [mapKey, val] of entriesToSet) {
+        const serializedKey = stringifyJsonValue(mapKey, String(mapKey));
+        const serializedValue = stringifyJsonValue(val, String(val));
+        let entryElement = existing.get(serializedKey);
+        if (!entryElement) {
+            entryElement = createMapEntryElement(serializedKey, persistent);
+            existing.set(serializedKey, entryElement);
+            mapContainer.appendChild(entryElement);
+        }
+        if (readElementValue(entryElement) !== serializedValue) {
+            writeElementValue(entryElement, serializedValue);
+        }
+    }
 
     return mapContainer;
 };
@@ -900,43 +1010,64 @@ export const useDOMState = (key, initialValue = undefined, storeId = 'default', 
     }, [key, storeId]);
 
     useEffect(() => {
-        const store = getOrCreateStore(storeId, persistent);
-        const stableInitialValue = initialValueRef.current;
+        let disposed = false;
+        let elementWatcher = null;
 
-        const isMap = currentValue instanceof Map || stableInitialValue instanceof Map;
-        const isArray = Array.isArray(currentValue) || Array.isArray(stableInitialValue);
+        // Find (or create, when the initial value knows the type) the element
+        // for this key and observe it. Returns null if it does not exist yet.
+        const attach = () => {
+            const store = getOrCreateStore(storeId, persistent);
+            const stableInitialValue = initialValueRef.current;
+            const latestValue = currentValueRef.current;
 
-        let targetElement = null;
-
-        if (isMap) {
-            targetElement = store.querySelector(`[data-map-key="${key}"]`);
-            if (!targetElement && (stableInitialValue !== undefined || currentValue !== undefined)) {
-                const mapToUse = stableInitialValue instanceof Map ? stableInitialValue : currentValue;
-                if (mapToUse instanceof Map) {
-                    targetElement = writeMapToDOM(store, key, mapToUse, persistent);
+            // The kind comes from the existing element, so a consumer without
+            // an initialValue still binds to an element created elsewhere.
+            let targetElement = store.querySelector(`[data-map-key="${key}"]`);
+            let kind = targetElement ? 'map' : null;
+            if (!targetElement) {
+                targetElement = store.querySelector(`[data-array-key="${key}"]`);
+                kind = targetElement ? 'array' : null;
+            }
+            if (!targetElement) {
+                targetElement = store.querySelector(`[data-key="${key}"]`);
+                kind = targetElement ? 'value' : null;
+            }
+            if (!targetElement) {
+                const initialMap = stableInitialValue instanceof Map ? stableInitialValue
+                    : (latestValue instanceof Map ? latestValue : null);
+                if (initialMap) {
+                    targetElement = writeMapToDOM(store, key, initialMap, persistent);
+                    kind = 'map';
+                } else if (Array.isArray(stableInitialValue)) {
+                    targetElement = writeArrayToDOM(store, key, stableInitialValue, persistent);
+                    kind = 'array';
+                } else if (stableInitialValue !== undefined) {
+                    targetElement = writeValueToDOM(store, key, stableInitialValue, persistent);
+                    kind = 'value';
                 }
             }
-        } else if (isArray) {
-            targetElement = store.querySelector(`[data-array-key="${key}"]`);
-            if (!targetElement && stableInitialValue !== undefined) {
-                targetElement = writeArrayToDOM(store, key, stableInitialValue, persistent);
-            }
-        } else {
-            targetElement = store.querySelector(`[data-key="${key}"]`);
-            if (!targetElement && stableInitialValue !== undefined) {
-                targetElement = writeValueToDOM(store, key, stableInitialValue, persistent);
-            }
-        }
+            if (!targetElement || !kind) return null;
 
-        // Set up individual MutationObserver for this element
-        let observer = null;
-        if (targetElement) {
             targetElementRef.current = targetElement;
-            observer = new MutationObserver((mutations) => {
+
+            // Pick up what the element holds right now (it may have been
+            // written by another client before this hook attached).
+            const readCurrent = () => (kind === 'map' ? readMapFromDOM(targetElement)
+                : (kind === 'array' ? readArrayFromDOM(targetElement) : readValueFromDOM(targetElement)));
+            const valueNow = readCurrent();
+            const comparableNow = kind === 'map' ? Array.from(valueNow.entries()) : valueNow;
+            const comparableCurrent = kind === 'map'
+                ? (latestValue instanceof Map ? Array.from(latestValue.entries()) : [])
+                : latestValue;
+            if (JSON.stringify(comparableNow) !== JSON.stringify(comparableCurrent)) {
+                setCurrentValue(valueNow);
+            }
+
+            const elementObserver = new MutationObserver((mutations) => {
                 mutations.forEach((mutation) => {
                     if (mutation.type === 'characterData' || mutation.type === 'childList') {
                         let newValue;
-                        if (isMap) {
+                        if (kind === 'map') {
                             newValue = readMapFromDOM(targetElement);
                             // Compare Maps by converting to JSON
                             const currentEntries = currentValueRef.current instanceof Map
@@ -946,7 +1077,7 @@ export const useDOMState = (key, initialValue = undefined, storeId = 'default', 
                             if (JSON.stringify(newEntries) !== JSON.stringify(currentEntries)) {
                                 setCurrentValue(newValue);
                             }
-                        } else if (isArray) {
+                        } else if (kind === 'array') {
                             newValue = readArrayFromDOM(targetElement);
                             if (JSON.stringify(newValue) !== JSON.stringify(currentValueRef.current)) {
                                 setCurrentValue(newValue);
@@ -961,13 +1092,35 @@ export const useDOMState = (key, initialValue = undefined, storeId = 'default', 
                 });
             });
 
-            observer.observe(targetElement, MUTATION_OBSERVER_CONFIG);
-            observerRef.current = observer;
+            elementObserver.observe(targetElement, MUTATION_OBSERVER_CONFIG);
+            observerRef.current = elementObserver;
+            return elementObserver;
+        };
+
+        let observer = attach();
+        if (!observer) {
+            // The element does not exist yet (no initialValue and nobody wrote
+            // it so far): attach as soon as it appears instead of staying
+            // undefined until a remount.
+            const watchRoot = document.querySelector(DOM_STORE_PARENT_SELECTOR) || document.body;
+            elementWatcher = new MutationObserver(() => {
+                if (disposed || observer) return;
+                observer = attach();
+                if (observer) {
+                    elementWatcher.disconnect();
+                    elementWatcher = null;
+                }
+            });
+            elementWatcher.observe(watchRoot, { childList: true, subtree: true });
         }
 
         return () => {
+            disposed = true;
             if (observer) {
                 observer.disconnect();
+            }
+            if (elementWatcher) {
+                elementWatcher.disconnect();
             }
             observerRef.current = null;
             targetElementRef.current = null;
@@ -1046,6 +1199,16 @@ export const setDOMState = (key, value, storeId = 'default', persistent = true) 
     writeStateToStore(store, key, value, persistent);
 };
 
+/**
+ * Upsert and remove single entries of a DOM-store map without rewriting it.
+ * @param {string} key - Map key in the store
+ * @param {{ set?: Iterable&lt;[any, any]>, remove?: Iterable&lt;any> }} mutations - Entries to set and keys to remove
+ */
+export const mutateDOMMap = (key, mutations, storeId = 'default', persistent = true) => {
+    const store = getOrCreateStore(storeId, persistent);
+    return writeDOMMapEntries(store, key, mutations, persistent);
+};
+
 export const deleteDOMState = (key, storeId = 'default') => {
     const store = document.querySelector(`[data-store-id="${storeId}"]`);
     if (!store) return;
@@ -1068,7 +1231,7 @@ export const deleteDOMState = (key, storeId = 'default') => {
         return;
     }
 };
-</code-fragment><code-fragment class="cookie-store" data-type="text/javascript+babel" name="Cookie Store">import React from 'react';
+</code-fragment><code-fragment class="cookie-store" data-type="text/javascript+babel" module name="Cookie Store">import React from 'react';
 const { useState, useEffect, useCallback, useRef } = React;
 
 import { useGlobalEvents } from '#CoreHelpers .global-events';
@@ -1154,7 +1317,7 @@ export const useCookieState = (key, initialValue = undefined, days = 365) => {
 
     return [value, setValueAndPersist];
 };
-</code-fragment><code-fragment class="webstrate-cookie-store" data-type="text/javascript+babel" name="Webstrate Cookie Store">import React from 'react';
+</code-fragment><code-fragment class="webstrate-cookie-store" data-type="text/javascript+babel" module name="Webstrate Cookie Store">import React from 'react';
 const { useState, useEffect, useCallback, useRef } = React;
 
 import { getCookie, setCookie, deleteCookie } from '#CoreHelpers .cookie-store';
@@ -1374,7 +1537,7 @@ export const deleteWebstrateCookie = async (name, scope = 'anywhere') => {
         deleteCookie(name);
     }
 };
-</code-fragment><code-fragment class="string-utils" data-type="text/javascript+babel" name="String Utils">export const toTrimmedString = (value) => {
+</code-fragment><code-fragment class="string-utils" data-type="text/javascript+babel" module name="String Utils">export const toTrimmedString = (value) => {
     if (value === null || value === undefined) {
         return '';
     }
@@ -1469,7 +1632,7 @@ dom-state {
         "codestrates-repos fragment_js_babel"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment data-type="application/json" name="Reloader Config">{
     "entryFragmentSelector": "#App .default",
@@ -1637,13 +1800,14 @@ clearTimeout(reloadTimer);
     "dependencies": [
         "#ImportMapping",
         "#CoreHelpers",
+        "#StundUser",
         "codestrates-repos editor_core",
         "codestrates-repos editor_preview",
         "codestrates-repos fragment_js_babel",
         "codestrates-repos fragment_markdown"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="default" data-type="text/javascript+babel" name="App">import React from 'react';
 import { useRef, useEffect } from 'react';
@@ -1728,9 +1892,11 @@ const { useMemo } = React;
 import { Tldraw, createTLStore, defaultShapeUtils } from 'tldraw';
 
 import { DynamicComponents } from '#CoreHelpers .dynamic-components';
+import { subscribeGlobalEvent } from '#CoreHelpers .global-events';
 import { uiOverrides, components, assetUrls } from '#App .editor-changes';
 import { useDOMSync } from '#App .dom-sync';
 import { WebstrateAssetStore } from '#App .webstrate-asset-store';
+import { getStundUser, STUND_USER_CHANGED_EVENT } from '#StundUser .stund-user';
 
 // Paste your tldraw license key here. Watermark visibility depends on the license type.
 const tldrawLicenseKey = '';
@@ -1759,13 +1925,15 @@ export function CanvasView({ shapeUtils, tools, counter }) {
             onMount={(editor) => {
                 window.tldrawEditor = editor;
 
-                const currentPreferences = editor.user.getUserPreferences();
-                const webstrateUserId = webstrate.user?.userId || '';
-                const isAuthenticated = Boolean(webstrateUserId && webstrateUserId !== 'anonymous:');
-                editor.user.updateUserPreferences({
-                    id: isAuthenticated ? webstrateUserId : currentPreferences.id,
-                    name: webstrate.user?.displayName || (isAuthenticated ? webstrateUserId : 'Anonymous')
-                });
+                const applyStundUser = () => {
+                    const stundUser = getStundUser();
+                    editor.user.updateUserPreferences({
+                        id: stundUser.userId,
+                        name: stundUser.displayName
+                    });
+                };
+                applyStundUser();
+                editor.disposables.add(subscribeGlobalEvent(STUND_USER_CHANGED_EVENT, applyStundUser));
 
                 setTimeout(() => {
                     editor.zoomToFit();
@@ -1986,16 +2154,68 @@ import {
     DocumentRecordType,
     InstancePresenceRecordType,
     PageRecordType,
+    atom,
+    computed,
     createPresenceStateDerivation,
     react
 } from 'tldraw';
 import { migrateTldrawStore } from '#App .tldraw-migration';
 import { readLastJsonObject } from '#CoreHelpers .string-utils';
+import { subscribeGlobalEvent } from '#CoreHelpers .global-events';
 
 
 
 const SCHEMA_TAG_NAME = 'tldraw-schema';
 const CANVAS_STATE_REPLACING_EVENT = 'tldraw-canvas-state-replacing';
+
+// tldraw's USER_COLORS (internal to tldraw, so copied here)
+const PRESENCE_COLORS = [
+    '#FF802B',
+    '#EC5E41',
+    '#F2555A',
+    '#F04F88',
+    '#E34BA9',
+    '#BD54C6',
+    '#9D5BD2',
+    '#7B66DC',
+    '#02B1CC',
+    '#11B3A3',
+    '#39B178',
+    '#55B467'
+];
+
+
+
+function hashString(value) {
+    let hash = 0;
+    for (let i = 0; i &lt; value.length; i++) {
+        hash = (hash * 31 + value.charCodeAt(i)) | 0;
+    }
+    return Math.abs(hash);
+}
+
+// Picks a cursor color that no other user currently present on the canvas uses.
+// Tabs of the same user share the color of that user's existing presence.
+function pickPresenceColor(store, ownPresenceId, ownUserId, preferredColor) {
+    const usedColors = new Set();
+    let ownUserColor = null;
+
+    store.allRecords().forEach((record) => {
+        if (record.typeName !== 'instance_presence' || record.id === ownPresenceId) return;
+        if (record.userId === ownUserId) {
+            ownUserColor = ownUserColor || record.color;
+        } else if (record.color) {
+            usedColors.add(record.color);
+        }
+    });
+
+    if (ownUserColor && !usedColors.has(ownUserColor)) return ownUserColor;
+    if (preferredColor && PRESENCE_COLORS.includes(preferredColor) && !usedColors.has(preferredColor)) {
+        return preferredColor;
+    }
+    const freeColor = PRESENCE_COLORS.find((color) => !usedColors.has(color));
+    return freeColor || PRESENCE_COLORS[hashString(ownUserId || '') % PRESENCE_COLORS.length];
+}
 
 
 
@@ -2285,10 +2505,7 @@ export function useDOMSync({ store, node }) {
                 isReplacingCanvasState = true;
                 stopObserver({ processPending: false });
             };
-            window.addEventListener(CANVAS_STATE_REPLACING_EVENT, canvasStateReplacingHandler);
-            cleanups.push(() => {
-                window.removeEventListener(CANVAS_STATE_REPLACING_EVENT, canvasStateReplacingHandler);
-            });
+            cleanups.push(subscribeGlobalEvent(CANVAS_STATE_REPLACING_EVENT, canvasStateReplacingHandler));
 
             cleanups.push(store.listen(function syncTldrawToDOM({ changes }) {
                 if (isReplacingCanvasState) return;
@@ -2311,7 +2528,19 @@ export function useDOMSync({ store, node }) {
 
             const clientPresenceId = InstancePresenceRecordType.createId(webstrate.clientId);
             const currentUser = store.props.users.currentUser;
-            const reactivePresence = createPresenceStateDerivation(currentUser, {
+            const getOwnUserId = () => currentUser.get()?.id || '';
+            const choosePresenceColor = () => pickPresenceColor(
+                store,
+                clientPresenceId,
+                getOwnUserId(),
+                currentUser.get()?.color
+            );
+            const presenceColor = atom('presence color', choosePresenceColor());
+            const presenceUser = computed('presence user', () => {
+                const user = currentUser.get();
+                return user ? { ...user, color: presenceColor.get() } : null;
+            });
+            const reactivePresence = createPresenceStateDerivation(presenceUser, {
                 instanceId: clientPresenceId
             })(store);
             cleanups.push(react('sync presence to webstrates', () => {
@@ -2328,6 +2557,14 @@ export function useDOMSync({ store, node }) {
                 store.mergeRemoteChanges(() => {
                     store.put([message]);
                 });
+
+                // On a color collision with another user, the user with the lower ID keeps the color.
+                const ownUserId = getOwnUserId();
+                if (message.color === presenceColor.get()
+                    && message.userId !== ownUserId
+                    && message.userId &lt; ownUserId) {
+                    presenceColor.set(choosePresenceColor());
+                }
             };
             node.webstrate.on('signal', signalHandler);
             cleanups.push(() => node.webstrate.off('signal', signalHandler));
@@ -2528,7 +2765,7 @@ export function migrateTldrawStore({ store, records, persistedSchema }) {
     "description": "A simple modal dialog for displaying menus.",
     "dependencies": [],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment data-type="text/markdown" name="README"># Dialog
 
@@ -2552,7 +2789,7 @@ import { Dialog, DialogHeader, Section } from '#Dialog .default';
     &lt;/Section>
 &lt;/Dialog>
 ```
-</code-fragment><code-fragment class="default" data-type="text/javascript+babel" name="Dialog Component">import React from 'react';
+</code-fragment><code-fragment class="default" data-type="text/javascript+babel" module name="Dialog Component">import React from 'react';
 const { useEffect, useState } = React;
 
 
@@ -3677,7 +3914,7 @@ export function Dialog({ children, className, visible, setVisible }) {
     "description": "Helper utilities for button bar composition and interactions.",
     "dependencies": [],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="dynamic-gui-component" data-type="text/javascript+babel" name="Button Bar Component">import React from 'react';
 
@@ -4020,9 +4257,9 @@ export function Main() {
         "#ImportMapping"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
-</wpm-descriptor></code-fragment><code-fragment class="default" data-type="text/javascript+babel" name="Canvas Helpers">import { isAccelKey, normalizeWheel, toRichText } from 'tldraw';
+</wpm-descriptor></code-fragment><code-fragment class="default" data-type="text/javascript+babel" module name="Canvas Helpers">import { isAccelKey, normalizeWheel, toRichText } from 'tldraw';
 
 export function forwardShapeZoomWheel(editor, event) {
     if (!event.ctrlKey && !event.metaKey) return false;
@@ -4423,7 +4660,7 @@ export const createSelectionScreenshotImage = async (shapeContext = []) => {
         "#Document"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="dynamic-canvas-component" data-type="text/javascript+babel" name="Shape Fullscreen">import React from 'react';
 const { useState, useEffect, useCallback, useRef } = React;
@@ -5564,23 +5801,312 @@ export function Main() {
         }
     }
 }
-</code-fragment></wpm-package></code-folder><code-folder name="Streaming"><wpm-package id="StreamManager" name="StreamManager"><code-fragment data-type="wpm/descriptor"><wpm-descriptor>{
-    "description": "A generic stream sharing class for Webstrate servers with stream signaling support.",
-    "dependencies": [],
+</code-fragment></wpm-package><wpm-package id="StundUser" name="StundUser"><code-fragment data-type="wpm/descriptor" name="descriptor">{
+    "description": "Stund user identity with customizable names for anonymous and logged-in users.",
+    "dependencies": [
+        "#ImportMapping",
+        "#CoreHelpers"
+    ],
     "assets": [],
     "version": "0.1.0"
 }
-</wpm-descriptor></code-fragment><code-fragment class="default" data-type="text/javascript+babel" name="Stream Manager">import React from 'react';
-const { useEffect, useState, useCallback } = React;
+<wpm-descriptor>{
+    "description": "Stund user identity with customizable names for anonymous and logged-in users.",
+    "dependencies": [
+        "#ImportMapping",
+        "#CoreHelpers"
+    ],
+    "assets": [],
+    "version": "0.2.0"
+}
+</wpm-descriptor></code-fragment><code-fragment data-type="text/markdown" name="README"># Stund User
 
-import { useDOMState } from '#CoreHelpers .dom-store';
-import { useGlobalEvents } from '#CoreHelpers .global-events';
+Provides the identity of the current user within Stund. Use it instead of reading `webstrate.user` directly whenever a user ID or display name is needed (history entities, chat authors, stream names, canvas cursors).
+
+
+## Resolution
+
+User IDs follow the Webstrates `name:provider` format:
+
+- **Custom name** set by the user: `&lt;slug>:stund` with the custom name as display name
+- **Logged-in Webstrates user** without a custom name: `webstrate.user.userId` and `webstrate.user.displayName`
+- **Anonymous user** without a custom name: a generated guest identity with a random four-digit number, e.g. `guest-4821:stund` with display name `Guest 4821`
+
+The custom name and guest ID are stored in the `stund-user` Webstrate cookie (`webstrate.user.cookies.anywhere` when logged in, a browser cookie otherwise). The name can be edited in the Activity Session dialog.
+
+
+## Import
+
+```js
+import { getStundUser, useStundUser, setStundUserName, stundUserReady, STUND_USER_CHANGED_EVENT } from '#StundUser .stund-user';
+```
+
+
+## API
+
+- `getStundUser()`: returns `{ userId, displayName, isCustom, isGuest, webstrateUserId }` synchronously; before the cookie has loaded, it returns the Webstrates user or a temporary guest
+- `stundUserReady`: promise that resolves once the stored user has loaded
+- `setStundUserName(name)`: sets a custom name; an empty name resets to the default
+- `useStundUser()`: React hook returning `[user, setStundUserName]`
+- `STUND_USER_CHANGED_EVENT` (`stund-user-changed`): global event (see `subscribeGlobalEvent` in `#CoreHelpers .global-events`) triggered with the new user as payload whenever the user changes
+
+
+## Usage
+
+```jsx
+function UserLabel() {
+    const [user] = useStundUser();
+    return &lt;span title={user.userId}>{user.displayName}&lt;/span>;
+}
+```
+</code-fragment><code-fragment class="stund-user" data-type="text/javascript+babel" module name="Stund User">import React from 'react';
+const { useState, useEffect } = React;
+
+import { getWebstrateCookie, setWebstrateCookie } from '#CoreHelpers .webstrate-cookie-store';
+import { triggerGlobalEvent, subscribeGlobalEvent } from '#CoreHelpers .global-events';
+
+
+
+const COOKIE_KEY = 'stund-user';
+const STUND_PROVIDER = 'stund';
+const ANONYMOUS_USER_ID = 'anonymous:';
+const MAX_NAME_LENGTH = 60;
+const MAX_SLUG_LENGTH = 40;
+
+export const STUND_USER_CHANGED_EVENT = 'stund-user-changed';
+
+// Shared across all importers and hot reloads of this module.
+const state = window.stundUser || (window.stundUser = {
+    stored: {},
+    user: null,
+    readyPromise: null,
+    pendingGuestId: null,
+    cookieHandler: null
+});
+
+
+
+function isObjectRecord(value) {
+    return value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function getWebstrateUserId() {
+    return (typeof webstrate !== 'undefined' && webstrate.user?.userId) || ANONYMOUS_USER_ID;
+}
+
+function isLoggedIn() {
+    return getWebstrateUserId() !== ANONYMOUS_USER_ID;
+}
+
+// Four-digit number (1000-9999) so guest names read as "Guest 4821"
+function generateGuestId() {
+    const values = new Uint32Array(1);
+    crypto.getRandomValues(values);
+    return String(1000 + (values[0] % 9000));
+}
+
+function getPendingGuestId() {
+    if (!state.pendingGuestId) {
+        state.pendingGuestId = generateGuestId();
+    }
+    return state.pendingGuestId;
+}
+
+export function slugifyUserName(name) {
+    const slug = String(name || '')
+        .normalize('NFKD')
+        .replace(/\p{Diacritic}/gu, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, MAX_SLUG_LENGTH)
+        .replace(/-+$/g, '');
+    return slug || 'user';
+}
+
+function normalizeName(name) {
+    return String(name || '').trim().replace(/\s+/g, ' ').slice(0, MAX_NAME_LENGTH);
+}
+
+export function resolveStundUser(stored) {
+    const webstrateUserId = getWebstrateUserId();
+    const customName = normalizeName(stored?.customName);
+
+    if (customName) {
+        return {
+            userId: `${slugifyUserName(customName)}:${STUND_PROVIDER}`,
+            displayName: customName,
+            isCustom: true,
+            isGuest: false,
+            webstrateUserId
+        };
+    }
+
+    if (webstrateUserId !== ANONYMOUS_USER_ID) {
+        return {
+            userId: webstrateUserId,
+            displayName: webstrate.user?.displayName || webstrateUserId,
+            isCustom: false,
+            isGuest: false,
+            webstrateUserId
+        };
+    }
+
+    const guestId = stored?.guestId || getPendingGuestId();
+    return {
+        userId: `guest-${guestId}:${STUND_PROVIDER}`,
+        displayName: `Guest ${guestId}`,
+        isCustom: false,
+        isGuest: true,
+        webstrateUserId
+    };
+}
+
+function applyStoredUser(stored) {
+    state.stored = isObjectRecord(stored) ? stored : {};
+    const previousUser = state.user;
+    const nextUser = Object.freeze(resolveStundUser(state.stored));
+    if (previousUser
+        && previousUser.userId === nextUser.userId
+        && previousUser.displayName === nextUser.displayName
+        && previousUser.isCustom === nextUser.isCustom
+        && previousUser.webstrateUserId === nextUser.webstrateUserId) {
+        return;
+    }
+
+    state.user = nextUser;
+    triggerGlobalEvent(STUND_USER_CHANGED_EVENT, nextUser);
+}
+
+async function persistStoredUser(stored) {
+    try {
+        await setWebstrateCookie(COOKIE_KEY, stored);
+    } catch (error) {
+        console.warn('Failed to persist the Stund user:', error);
+    }
+}
+
+async function loadStoredUser() {
+    let stored = null;
+    try {
+        stored = await getWebstrateCookie(COOKIE_KEY);
+    } catch (error) {
+        console.warn('Failed to load the Stund user:', error);
+    }
+
+    stored = isObjectRecord(stored) ? stored : {};
+    if (!isLoggedIn() && !stored.guestId) {
+        stored = { ...stored, guestId: getPendingGuestId() };
+        await persistStoredUser(stored);
+    }
+
+    applyStoredUser(stored);
+}
+
+function listenForRemoteChanges() {
+    if (typeof webstrate === 'undefined' || typeof webstrate.on !== 'function') return;
+
+    if (state.cookieHandler) {
+        webstrate.off('cookieUpdateAnywhere', state.cookieHandler);
+    }
+
+    state.cookieHandler = (key, value) => {
+        if (key === COOKIE_KEY) {
+            applyStoredUser(value);
+        }
+    };
+    webstrate.on('cookieUpdateAnywhere', state.cookieHandler);
+}
+
+
+
+/**
+ * Returns the current Stund user synchronously.
+ * Before the stored user has loaded, this is the Webstrates user or a temporary guest.
+ */
+export function getStundUser() {
+    if (!state.user) {
+        state.user = Object.freeze(resolveStundUser(state.stored));
+    }
+    return state.user;
+}
+
+/**
+ * Sets a custom display name. An empty name resets to the Webstrates or guest default.
+ */
+export async function setStundUserName(name) {
+    await stundUserReady;
+
+    const customName = normalizeName(name);
+    const nextStored = { ...state.stored };
+    if (customName) {
+        nextStored.customName = customName;
+    } else {
+        delete nextStored.customName;
+    }
+
+    applyStoredUser(nextStored);
+    await persistStoredUser(nextStored);
+}
+
+/**
+ * React hook returning [stundUser, setStundUserName].
+ */
+export function useStundUser() {
+    const [user, setUser] = useState(getStundUser);
+
+    useEffect(() => {
+        const update = () => setUser(getStundUser());
+        const unsubscribe = subscribeGlobalEvent(STUND_USER_CHANGED_EVENT, update);
+        update();
+        return unsubscribe;
+    }, []);
+
+    return [user, setStundUserName];
+}
+
+if (!state.readyPromise) {
+    state.readyPromise = loadStoredUser();
+}
+listenForRemoteChanges();
+
+export const stundUserReady = state.readyPromise;
+</code-fragment></wpm-package></code-folder><code-folder name="Streaming"><wpm-package id="StreamManager" name="StreamManager"><code-fragment data-type="wpm/descriptor"><wpm-descriptor>{
+    "description": "A generic stream sharing class for Webstrate servers with stream signaling support.",
+    "dependencies": [
+        "#CoreHelpers",
+        "#StundUser",
+        "#SessionHistory"
+    ],
+    "assets": [],
+    "version": "0.2.0"
+}
+</wpm-descriptor></code-fragment><code-fragment class="default" data-type="text/javascript+babel" module name="Stream Manager">import React from 'react';
+const { useEffect, useCallback } = React;
+
+import { useDOMState, getDOMState, mutateDOMMap } from '#CoreHelpers .dom-store';
+import { useGlobalEvents, subscribeGlobalEvent } from '#CoreHelpers .global-events';
+import { getStundUser } from '#StundUser .stund-user';
+import { startICEServerSync, refreshICEServers, ICE_SERVERS_APPLIED_EVENT } from '#SessionHistory .ice-config';
 
 
 
 if (!window.clientStreams) {
     window.clientStreams = new Map();
 }
+
+if (!window.streamShares) {
+    window.streamShares = { active: new Map(), pending: new Map() };
+}
+const streamShares = window.streamShares;
+
+// webstrates installs the signaling API asynchronously after the element is
+// added to the DOM, so a synchronous check fails for the creating client.
+const SIGNALING_API_TIMEOUT_MS = 10000;
+const ICE_READY_TIMEOUT_MS = 2500;
+const RE_REQUEST_DELAY_MS = 1000;
+const OWN_CLIENT_ID_CHECK_INTERVAL_MS = 5000;
+const CLEANUP_INTERVAL_MS = 30000;
 
 const generateStreamId = (clientId, streamKey) => {
     return streamKey + clientId;
@@ -5598,7 +6124,45 @@ const removeStreamObjectToWindowMap = (clientId, streamKey) => {
         stream.getTracks().forEach(track => track.stop());
         window.clientStreams.delete(streamId);
     }
-}
+};
+
+const ownDisplayName = () => getStundUser().displayName;
+
+const ensureSignalingElement = async (signalingElementSelector) => {
+    let element = document.querySelector(signalingElementSelector);
+    if (!element) {
+        const tagName = signalingElementSelector.replace(/^[#.]/, '').split(/[.#\s]/)[0] || 'div';
+        element = document.createElement(tagName);
+        if (signalingElementSelector.startsWith('#')) {
+            element.id = signalingElementSelector.slice(1).split(/[.\s]/)[0];
+        }
+        document.body.appendChild(element);
+        WPMv2.stripProtection(element);
+    }
+
+    const deadline = Date.now() + SIGNALING_API_TIMEOUT_MS;
+    while (!element.webstrate?.signalStream) {
+        if (Date.now() > deadline) {
+            console.warn('StreamManager: The webstrate implementation or element does not support webstrate stream signalling, stream sharing is disabled', element);
+            return null;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return element;
+};
+
+/**
+ * Returns the MediaStream a client shares under a stream key, or null.
+ * Looks the stream up through the shared map first, so a stream keeps
+ * resolving after its streamer reconnected with a new clientId.
+ */
+export const getClientStream = (streamKey, clientId) => {
+    if (!clientId) return null;
+    const sharedStreamId = getDOMState('client-streams-' + streamKey)?.get?.(clientId);
+    return (sharedStreamId && window.clientStreams.get(sharedStreamId))
+        || window.clientStreams.get(generateStreamId(clientId, streamKey))
+        || null;
+};
 
 
 /**
@@ -5607,46 +6171,32 @@ const removeStreamObjectToWindowMap = (clientId, streamKey) => {
  * @param {string} streamKey - Key for storing streams in DOM Store
  */
 export function StreamManager({ signalingElementSelector, streamKey }) {
-    const [clientStreams, setClientStreams] = useDOMState('client-streams-' + streamKey, new Map());
-    const [clientNames, setClientNames] = useDOMState('client-names-' + streamKey, new Map());
+    const [clientStreams] = useDOMState('client-streams-' + streamKey, new Map());
     const { triggerEvent, subscribeEvent } = useGlobalEvents();
 
+    useEffect(() => {
+        startICEServerSync();
+    }, []);
+
+    // The shared maps are only ever changed entry by entry: writing a whole
+    // map from this page's state would delete entries other clients added.
     const addOwnStream = useCallback((clientId, stream) => {
-        console.log('StreamManager: acceptNewStream called for client', clientId, stream);
+        console.log('StreamManager: addOwnStream called for client', clientId, stream);
 
-        const streamId = generateStreamId(clientId, streamKey);
         addStreamObjectToWindowMap(clientId, stream, streamKey);
-
-        setClientStreams((clientStreams) => {
-            const newMap = new Map(clientStreams);
-            newMap.set(clientId, streamId);
-            return newMap;
-        });
-        setClientNames((clientNames) => {
-            const newMap = new Map(clientNames);
-            newMap.set(clientId, webstrate.user?.displayName || 'Anonymous');
-            return newMap;
-        });
+        mutateDOMMap('client-streams-' + streamKey, { set: [[clientId, generateStreamId(clientId, streamKey)]] });
+        mutateDOMMap('client-names-' + streamKey, { set: [[clientId, ownDisplayName()]] });
         triggerEvent('stream-added-' + streamKey, { clientId, stream });
-    }, [streamKey, setClientStreams, setClientNames, triggerEvent]);
+    }, [streamKey, triggerEvent]);
 
-    const removeExistingStream = useCallback((clientId) => {
-        console.log('StreamManager: removeExistingStream called for client', clientId);
+    const removeOwnStream = useCallback((clientId) => {
+        console.log('StreamManager: removeOwnStream called for client', clientId);
 
         removeStreamObjectToWindowMap(clientId, streamKey);
-
-        setClientStreams((clientStreams) => {
-            const newMap = new Map(clientStreams);
-            newMap.delete(clientId);
-            return newMap;
-        });
-        setClientNames((clientNames) => {
-            const newMap = new Map(clientNames);
-            newMap.delete(clientId);
-            return newMap;
-        });
+        mutateDOMMap('client-streams-' + streamKey, { remove: [clientId] });
+        mutateDOMMap('client-names-' + streamKey, { remove: [clientId] });
         triggerEvent('stream-removed-' + streamKey, { clientId });
-    }, [streamKey, setClientStreams, setClientNames, triggerEvent]);
+    }, [streamKey, triggerEvent]);
 
     useEffect(() => {
         const unsubscribeAdded = subscribeEvent('local-stream-added-' + streamKey, (event) => {
@@ -5655,78 +6205,147 @@ export function StreamManager({ signalingElementSelector, streamKey }) {
         });
         const unsubscribeRemoved = subscribeEvent('local-stream-removed-' + streamKey, (event) => {
             console.log('StreamManager: local-stream-removed event received:', event);
-            removeExistingStream(event.clientId);
+            removeOwnStream(event.clientId);
         });
         return () => {
             unsubscribeAdded();
             unsubscribeRemoved();
         };
-    }, [subscribeEvent, streamKey, addOwnStream, removeExistingStream]);
+    }, [subscribeEvent, streamKey, addOwnStream, removeOwnStream]);
 
+    // Receive the streams other clients share. A closed connection is only
+    // cleaned up locally (the shared entry belongs to the streamer), and the
+    // streams are re-requested so the connection is rebuilt.
     useEffect(() => {
-        let newElement = document.querySelector(signalingElementSelector);
-        if (!newElement) {
-            const tagName = signalingElementSelector.replace(/^[#.]/, '').split(/[.#\s]/)[0] || 'div';
-            newElement = document.createElement(tagName);
-            if (signalingElementSelector.startsWith('#')) {
-                newElement.id = signalingElementSelector.slice(1).split(/[.\s]/)[0];
-            }
-            document.body.appendChild(newElement);
-            WPMv2.stripProtection(newElement);
-        }
+        let cancelled = false;
+        let element = null;
+        let reRequestTimer = null;
 
-        if (!newElement.parentElement) {
-            console.warn('StreamManager: StreamShare element must be in DOM', newElement);
-            return;
-        }
-
-        if (!newElement.webstrate || !newElement.webstrate.signalStream) {
-            console.warn('StreamManager: The webstrate implementation or element does not support webstrate stream signalling, stream sharing is disabled', newElement);
-            return;
-        }
-
-        const signalStreamHandler = (clientId, meta, accept) => {
-            accept((stream) => {
+        const handler = (clientId, meta, accept) => {
+            let receivedStream = null;
+            const connection = accept((stream) => {
                 console.log('StreamManager: Received new stream from client', clientId, stream);
+                receivedStream = stream;
                 addStreamObjectToWindowMap(clientId, stream, streamKey);
                 triggerEvent('stream-added-' + streamKey, { clientId, stream });
             });
+            connection?.onclose?.(() => {
+                console.log('StreamManager: connection to client', clientId, 'closed');
+                const streamId = generateStreamId(clientId, streamKey);
+                // A rebuilt connection may already have delivered a new stream.
+                if (receivedStream && window.clientStreams.get(streamId) === receivedStream) {
+                    removeStreamObjectToWindowMap(clientId, streamKey);
+                    triggerEvent('stream-removed-' + streamKey, { clientId });
+                }
+                scheduleReRequest();
+            });
         };
 
-        newElement.webstrate.on('signalStream', signalStreamHandler);
+        // Re-registering the listener re-requests all streams; connections
+        // that are still alive are not affected.
+        const reRequest = () => {
+            reRequestTimer = null;
+            if (cancelled || !element) return;
+            try {
+                element.webstrate.off('signalStream', handler);
+                element.webstrate.on('signalStream', handler);
+            } catch (error) {
+                console.warn('StreamManager: could not re-request streams:', error?.message ?? error);
+            }
+        };
+
+        const scheduleReRequest = () => {
+            if (cancelled || reRequestTimer) return;
+            reRequestTimer = setTimeout(reRequest, RE_REQUEST_DELAY_MS);
+        };
+
+        (async () => {
+            const signalingElement = await ensureSignalingElement(signalingElementSelector);
+            if (cancelled || !signalingElement) return;
+            element = signalingElement;
+            element.webstrate.on('signalStream', handler);
+        })();
+
+        const unsubscribeICEServersApplied = subscribeGlobalEvent(ICE_SERVERS_APPLIED_EVENT, scheduleReRequest);
+        webstrate.on('clientJoin', scheduleReRequest);
 
         return () => {
-            newElement.webstrate.off('signalStream', signalStreamHandler);
+            cancelled = true;
+            if (reRequestTimer) clearTimeout(reRequestTimer);
+            unsubscribeICEServersApplied();
+            webstrate.off('clientJoin', scheduleReRequest);
+            if (element) {
+                try {
+                    element.webstrate.off('signalStream', handler);
+                } catch {
+                    // The element or its API is already gone.
+                }
+            }
         };
-    }, [signalingElementSelector, addOwnStream, streamKey, triggerEvent]);
+    }, [signalingElementSelector, streamKey, triggerEvent]);
 
+    // A websocket reconnect gives this client a new clientId while its peer
+    // connections keep running. Move the own share's entries to the new id;
+    // the shared stream id stays the same so other clients keep resolving it.
+    useEffect(() => {
+        let lastOwnClientId = webstrate.clientId;
+
+        const checkOwnClientId = () => {
+            const currentClientId = webstrate.clientId;
+            if (!currentClientId || currentClientId === lastOwnClientId) return;
+            const previousClientId = lastOwnClientId;
+            lastOwnClientId = currentClientId;
+
+            const share = streamShares.active.get(streamKey);
+            if (!share) return;
+
+            console.log('StreamManager: own clientId changed from', previousClientId, 'to', currentClientId, '- moving the share');
+            window.clientStreams.set(generateStreamId(currentClientId, streamKey), share.stream);
+            mutateDOMMap('client-streams-' + streamKey, {
+                remove: [previousClientId],
+                set: [[currentClientId, share.streamId]]
+            });
+            mutateDOMMap('client-names-' + streamKey, {
+                remove: [previousClientId],
+                set: [[currentClientId, ownDisplayName()]]
+            });
+            triggerEvent('stream-added-' + streamKey, { clientId: currentClientId, stream: share.stream });
+            triggerEvent('stream-client-changed-' + streamKey, { previousClientId, clientId: currentClientId });
+        };
+
+        webstrate.on('clientJoin', checkOwnClientId);
+        const intervalId = setInterval(checkOwnClientId, OWN_CLIENT_ID_CHECK_INTERVAL_MS);
+
+        return () => {
+            webstrate.off('clientJoin', checkOwnClientId);
+            clearInterval(intervalId);
+        };
+    }, [streamKey, triggerEvent]);
+
+    // Remove entries of clients that left, unless their stream is still
+    // alive (a reconnecting streamer moves its entry to its new id itself).
     useEffect(() => {
         const cleanup = () => {
-            // Remove streams when a client leaves or joins
-            const activeStreams = new Map();
+            if (!(clientStreams instanceof Map)) return;
+            const removals = [];
             for (const [clientId, streamId] of clientStreams.entries()) {
-                if (webstrate.clients.includes(clientId)) {
-                    activeStreams.set(clientId, streamId);
-                }
+                if (webstrate.clients.includes(clientId)) continue;
+                if (window.clientStreams.get(streamId)?.active) continue;
+                if (window.clientStreams.get(generateStreamId(clientId, streamKey))?.active) continue;
+                removals.push(clientId);
             }
-            if (activeStreams.size !== clientStreams.size) {
-                setClientStreams(activeStreams);
-            }
+            if (removals.length === 0) return;
 
-            const activeNames = new Map();
-            for (const [clientId, name] of clientNames.entries()) {
-                if (webstrate.clients.includes(clientId)) {
-                    activeNames.set(clientId, name);
-                }
-            }
-            if (activeNames.size !== clientNames.size) {
-                setClientNames(activeNames);
+            mutateDOMMap('client-streams-' + streamKey, { remove: removals });
+            mutateDOMMap('client-names-' + streamKey, { remove: removals });
+            for (const clientId of removals) {
+                triggerEvent('stream-removed-' + streamKey, { clientId });
             }
         };
 
         webstrate.on('clientPart', cleanup);
         webstrate.on('clientJoin', cleanup);
-        const intervalId = setInterval(cleanup, 30000);
+        const intervalId = setInterval(cleanup, CLEANUP_INTERVAL_MS);
         cleanup();
 
         return () => {
@@ -5734,7 +6353,7 @@ export function StreamManager({ signalingElementSelector, streamKey }) {
             webstrate.off('clientJoin', cleanup);
             clearInterval(intervalId);
         };
-    }, [clientStreams, setClientStreams, clientNames, setClientNames]);
+    }, [clientStreams, streamKey, triggerEvent]);
 
     return &lt;div className={'stream-manager-' + streamKey} style={{ display: 'none' }}>&lt;/div>;
 };
@@ -5746,109 +6365,130 @@ export function StreamManager({ signalingElementSelector, streamKey }) {
  * @param {string} streamKey - Key for storing streams in DOM Store
  * @param {string} media - Type of media to share ('displayMedia' or 'userMedia')
  * @param {Object} displayOptions - Options for media display
- * @returns {Object} - Object with shareStream and stopSharing functions, plus currentStream state
+ * @returns {Array} - [startStreamSharing, stopStreamSharing]
  */
 export function useStreamSharing(signalingElementSelector, streamKey, media, displayOptions = null) {
-    const [element, setElement] = useState(null);
-    const [currentStream, setCurrentStream] = useState(null);
-    const [currentSignallingFunction, setCurrentSignallingFunction] = useState(null);
-    const [supported, setSupported] = useState(true);
     const { triggerEvent } = useGlobalEvents();
 
-    useEffect(() => {
-        let newElement = document.querySelector(signalingElementSelector);
-        if (!newElement) {
-            newElement = document.createElement(signalingElementSelector);
-            document.body.appendChild(newElement);
-            WPMv2.stripProtection(newElement);
+    // Stops the page's share for this key, whichever component started it.
+    const stopStreamSharing = useCallback(() => {
+        const share = streamShares.active.get(streamKey);
+        if (share) {
+            streamShares.active.delete(streamKey);
+            // stopStreamSignal only withdraws the registration; close the
+            // listeners' connections too so they do not linger until reload.
+            for (const connection of share.connections.values()) {
+                try {
+                    connection?.close?.();
+                } catch {
+                    // The connection is already gone.
+                }
+            }
+            try {
+                share.element.webstrate.stopStreamSignal(share.signalFunction);
+            } catch {
+                // The element or its API is already gone.
+            }
+            share.stream.getTracks().forEach((track) => track.stop());
+            for (const [streamId, stream] of window.clientStreams.entries()) {
+                if (stream === share.stream) window.clientStreams.delete(streamId);
+            }
         }
+        triggerEvent('local-stream-removed-' + streamKey, { clientId: webstrate.clientId });
+    }, [streamKey, triggerEvent]);
 
-        if (!newElement.parentElement) {
-            console.error('useStreamSharing: StreamShare element must be in DOM');
-            setSupported(false);
-            return;
-        }
-
-        if (!newElement.webstrate || !newElement.webstrate.signalStream) {
-            console.log('useStreamSharing: The webstrate implementation or element does not support webstrate stream signalling, stream sharing is disabled', newElement);
-            setSupported(false);
-            return;
-        }
-
-        setElement(newElement);
-    }, [signalingElementSelector]);
-
-    const startStreamSharing = async () => {
+    const startStreamSharing = useCallback(() => {
         console.log('useStreamSharing: startStreamSharing called', media, displayOptions);
-        if (!supported) {
-            console.log('useStreamSharing: Tried to share a stream on an unsupported StreamManager, see previous warnings');
-            return;
-        }
+
+        // A second start while the permission prompt is still open joins the
+        // first one instead of registering a second, unstoppable stream.
+        const pendingStart = streamShares.pending.get(streamKey);
+        if (pendingStart) return pendingStart;
 
         if (!displayOptions) {
             console.error('useStreamSharing: displayOptions are required to share a stream.');
-            return;
+            return Promise.resolve(null);
         }
 
-        // Stop existing stream if any
-        if (currentStream) {
-            stopStreamSharing();
-        }
+        const start = (async () => {
+            try {
+                // Fetch the meeting's ICE servers during the permission prompt.
+                const iceReady = refreshICEServers();
 
-        try {
-            // Get the stream
-            let newStream;
-            if (media === 'displayMedia') {
-                newStream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
-            } else {
-                newStream = await navigator.mediaDevices.getUserMedia(displayOptions);
-            }
+                const element = await ensureSignalingElement(signalingElementSelector);
+                if (!element) return null;
 
-            // Create signalling function
-            // Track which clients have already received the stream to prevent duplicate signaling
-            const signaledClients = new Set();
-            const signalFunction = function signalStream(clientId, accept) {
-                // Prevent signaling to self or re-signaling to same client
-                if (clientId === webstrate.clientId || signaledClients.has(clientId)) {
-                    return;
+                let newStream;
+                if (media === 'displayMedia') {
+                    newStream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
+                } else {
+                    newStream = await navigator.mediaDevices.getUserMedia(displayOptions);
                 }
-                signaledClients.add(clientId);
 
-                let con = accept(newStream, {}, () => {
-                    console.log('useStreamSharing:  client ' + clientId + ' started receiving our stream');
+                // Peer connections read the ICE config once at creation, so wait
+                // briefly for it; a slow history server never blocks the share.
+                await Promise.race([iceReady, new Promise((resolve) => setTimeout(resolve, ICE_READY_TIMEOUT_MS))]);
+
+                // A new share replaces the existing one.
+                if (streamShares.active.has(streamKey)) {
+                    stopStreamSharing();
+                }
+
+                const connections = new Map();
+                // Track which clients have already received the stream to prevent duplicate signaling
+                const signaledClients = new Set();
+                const signalFunction = function signalStream(clientId, accept) {
+                    // Prevent signaling to self or re-signaling to same client
+                    if (clientId === webstrate.clientId || signaledClients.has(clientId)) {
+                        return;
+                    }
+                    signaledClients.add(clientId);
+
+                    const connection = accept(newStream, {}, () => {
+                        console.log('useStreamSharing: client ' + clientId + ' started receiving our stream');
+                    });
+                    connections.set(clientId, connection);
+                    connection?.onclose?.(() => {
+                        console.log('useStreamSharing: client ' + clientId + ' stopped receiving our stream');
+                        signaledClients.delete(clientId);
+                        connections.delete(clientId);
+                    });
+                };
+
+                // The browser can end the capture on its own (Chrome's "Stop
+                // sharing" bar, an unplugged camera, a closed shared tab).
+                const onTrackEnded = () => {
+                    if (streamShares.active.get(streamKey)?.stream !== newStream) return;
+                    if (newStream.getTracks().every((track) => track.readyState === 'ended')) {
+                        stopStreamSharing();
+                    }
+                };
+                newStream.getTracks().forEach((track) => track.addEventListener('ended', onTrackEnded));
+
+                console.log('useStreamSharing: Starting stream');
+                element.webstrate.signalStream(signalFunction);
+
+                streamShares.active.set(streamKey, {
+                    element,
+                    signalFunction,
+                    stream: newStream,
+                    streamId: generateStreamId(webstrate.clientId, streamKey),
+                    connections
                 });
-                con.onclose(() => {
-                    console.log('useStreamSharing:  client ' + clientId + ' stopped receiving our stream');
-                    signaledClients.delete(clientId);
-                });
-            };
+                triggerEvent('local-stream-added-' + streamKey, { clientId: webstrate.clientId, stream: newStream });
 
-            // Register the stream on the element
-            console.log('useStreamSharing:  Starting stream');
-            element.webstrate.signalStream(signalFunction);
+                return newStream;
+            } catch (error) {
+                console.error('Error sharing stream:', error);
+                return null;
+            } finally {
+                streamShares.pending.delete(streamKey);
+            }
+        })();
 
-            setCurrentStream(newStream);
-            setCurrentSignallingFunction(() => signalFunction);
-            triggerEvent('local-stream-added-' + streamKey, { clientId: webstrate.clientId, stream: newStream });
-
-            return newStream;
-        } catch (error) {
-            console.error('Error sharing stream:', error);
-            return null;
-        }
-    };
-
-    const stopStreamSharing = () => {
-        if (currentSignallingFunction && element) {
-            element.webstrate.stopStreamSignal(currentSignallingFunction);
-            setCurrentSignallingFunction(null);
-        }
-        if (currentStream) {
-            currentStream.getTracks().forEach(track => track.stop());
-            setCurrentStream(null);
-        }
-        triggerEvent('local-stream-removed-' + streamKey, { clientId: webstrate.clientId });
-    };
+        streamShares.pending.set(streamKey, start);
+        return start;
+    }, [media, displayOptions, signalingElementSelector, streamKey, stopStreamSharing, triggerEvent]);
 
     return [startStreamSharing, stopStreamSharing];
 }
@@ -5858,13 +6498,15 @@ export function createStreamModule({ streamKey, signalingElementSelector, mediaA
         &lt;StreamManager signalingElementSelector={signalingElementSelector} streamKey={streamKey} />
     );
 
+    // Empty maps as initial values so consumers bind to the store from their
+    // first render instead of staying undefined on a fresh document.
     const useClientStreams = () => {
-        const [clientStreams] = useDOMState('client-streams-' + streamKey);
+        const [clientStreams] = useDOMState('client-streams-' + streamKey, new Map());
         return clientStreams;
     };
 
     const useClientNames = () => {
-        const [clientNames] = useDOMState('client-names-' + streamKey);
+        const [clientNames] = useDOMState('client-names-' + streamKey, new Map());
         return clientNames;
     };
 
@@ -5886,9 +6528,9 @@ export function createStreamModule({ streamKey, signalingElementSelector, mediaA
         "#StreamManager"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
-</wpm-descriptor></code-fragment><code-fragment class="default dynamic-gui-component" data-type="text/javascript+babel" name="Audio Stream Manager">import { createStreamModule } from '#StreamManager .default';
+</wpm-descriptor></code-fragment><code-fragment class="default dynamic-gui-component" data-type="text/javascript+babel" module name="Audio Stream Manager">import { createStreamModule } from '#StreamManager .default';
 
 const audioStreamModule = createStreamModule({
     streamKey: 'audio-stream',
@@ -5917,9 +6559,9 @@ export const useAudioStreamSharing = audioStreamModule.useStreamSharing;
         "#StreamManager"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
-</wpm-descriptor></code-fragment><code-fragment class="default dynamic-gui-component" data-type="text/javascript+babel" name="Video Stream Manager">import { createStreamModule } from '#StreamManager .default';
+</wpm-descriptor></code-fragment><code-fragment class="default dynamic-gui-component" data-type="text/javascript+babel" module name="Video Stream Manager">import { createStreamModule } from '#StreamManager .default';
 
 const videoStreamModule = createStreamModule({
     streamKey: 'video-stream',
@@ -5942,9 +6584,9 @@ export const useVideoStreamSharing = videoStreamModule.useStreamSharing;
         "#StreamManager"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
-</wpm-descriptor></code-fragment><code-fragment class="default dynamic-gui-component" data-type="text/javascript+babel" name="Screen Stream Manager">import { createStreamModule } from '#StreamManager .default';
+</wpm-descriptor></code-fragment><code-fragment class="default dynamic-gui-component" data-type="text/javascript+babel" module name="Screen Stream Manager">import { createStreamModule } from '#StreamManager .default';
 
 const screenStreamModule = createStreamModule({
     streamKey: 'screen-stream',
@@ -5973,70 +6615,96 @@ export const useScreenStreamSharing = screenStreamModule.useStreamSharing;
 </code-fragment></wpm-package><wpm-package id="AudioStream" name="AudioStream"><code-fragment data-type="wpm/descriptor"><wpm-descriptor>{
     "description": "Stream component for audio streams.",
     "dependencies": [
-        "#AudioStreamManager"
+        "#CoreHelpers",
+        "#StreamManager",
+        "#AudioStreamManager",
+        "#ScreenStreamManager"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="dynamic-gui-component" data-type="text/javascript+babel" name="Audio Stream Element">import React from 'react';
 const { useCallback, useEffect, useRef, useState } = React;
 
 import { useGlobalEvents } from '#CoreHelpers .global-events';
+import { getClientStream } from '#StreamManager .default';
 import {
     useAudioClientStreams,
-    STREAM_KEY,
+    STREAM_KEY as AUDIO_STREAM_KEY,
     MUTE_ALL_OTHERS_CHANGED_EVENT,
     MUTE_ALL_OTHERS_REQUEST_EVENT
 } from '#AudioStreamManager .default';
+import { useScreenClientStreams, STREAM_KEY as SCREEN_STREAM_KEY } from '#ScreenStreamManager .default';
 
 
 
-function AudioStreamComponent({ clientId, muteAllOtherClients }) {
+// Plays the audio of other clients' streams: microphones, and the tab audio
+// of screen shares. Screen shapes keep their video muted, so each stream is
+// heard exactly once however many shapes show it.
+function AudioStreamComponent({ streamKey, clientId, muteAllOtherClients }) {
     const audioRef = useRef();
+    const playOnClickRef = useRef(null);
     const { subscribeEvent } = useGlobalEvents();
 
+    const removePlayOnClick = useCallback(() => {
+        if (!playOnClickRef.current) return;
+        document.querySelector('#app-root')?.removeEventListener('click', playOnClickRef.current);
+        playOnClickRef.current = null;
+    }, []);
+
     const updateMediaStream = useCallback(async () => {
+        const audioElement = audioRef.current;
+        if (!audioElement) return;
+        // Own audio is never played back.
         if (!clientId || clientId === webstrate.clientId) {
-            audioRef.current.srcObject = null;
+            audioElement.srcObject = null;
             return;
         }
 
         console.log('AudioStreamComponent: updating audio stream for client:', clientId);
-        const mediaStream = window.clientStreams?.get(STREAM_KEY + clientId);
-        console.log('AudioStreamComponent: mediaStream found:', mediaStream);
-        audioRef.current.srcObject = mediaStream?.active ? mediaStream : null;
+        // Bind the stream even if it is not active yet: remote tracks can
+        // arrive a moment later, and nothing would retry the binding.
+        const mediaStream = getClientStream(streamKey, clientId);
+        if (audioElement.srcObject !== mediaStream) {
+            audioElement.srcObject = mediaStream;
+        }
 
-        if (!audioRef.current.srcObject) return;
+        if (!audioElement.srcObject) return;
 
-        audioRef.current.muted = muteAllOtherClients;
+        audioElement.muted = muteAllOtherClients;
+        if (!audioElement.paused) return;
 
         console.log('AudioStreamComponent: playing audio stream');
         try {
-            await audioRef.current.play();
+            await audioElement.play();
             console.log('AudioStreamComponent: audio playback started successfully');
         } catch (error) {
+            // One pending click handler per element, however often this runs.
+            if (playOnClickRef.current) return;
             console.warn('AudioStreamComponent: autoplay failed, will play on user interaction:', error);
-            // Add click handler to play audio if autoplay fails
             const playOnClick = async () => {
                 console.log('AudioStreamComponent: user interaction detected, attempting to play audio...');
                 try {
-                    await audioRef.current.play();
-                    document.querySelector('#app-root').removeEventListener('click', playOnClick);
+                    await audioElement.play();
+                    removePlayOnClick();
                 } catch (e) {
                     console.error('AudioStreamComponent: play on click failed:', e);
                 }
             };
-            document.querySelector('#app-root').addEventListener('click', playOnClick);
+            playOnClickRef.current = playOnClick;
+            document.querySelector('#app-root')?.addEventListener('click', playOnClick);
         }
-    }, [clientId, muteAllOtherClients]);
+    }, [streamKey, clientId, muteAllOtherClients, removePlayOnClick]);
+
+    useEffect(() => removePlayOnClick, [removePlayOnClick]);
 
     useEffect(() => {
-        const unsubscribe = subscribeEvent('stream-added-' + STREAM_KEY, (event) => {
+        const unsubscribe = subscribeEvent('stream-added-' + streamKey, (event) => {
             console.log('AudioStreamComponent: stream-added event received in AudioStreamComponent:', event);
             updateMediaStream();
         });
         return () => unsubscribe();
-    }, [subscribeEvent, updateMediaStream]);
+    }, [subscribeEvent, streamKey, updateMediaStream]);
 
     useEffect(() => {
         updateMediaStream();
@@ -6047,11 +6715,14 @@ function AudioStreamComponent({ clientId, muteAllOtherClients }) {
         audioRef.current.muted = muteAllOtherClients;
     }, [muteAllOtherClients]);
 
-    return &lt;audio client-id={clientId} ref={audioRef} />;
+    return &lt;audio client-id={clientId} stream-key={streamKey} ref={audioRef} />;
 }
+
+const clientIdsOf = (clientStreams) => (clientStreams instanceof Map ? Array.from(clientStreams.keys()) : []);
 
 export function Main() {
     const audioClientStreams = useAudioClientStreams();
+    const screenClientStreams = useScreenClientStreams();
     const { triggerEvent, subscribeEvent } = useGlobalEvents();
     const [muteAllOtherClients, setMuteAllOtherClients] = useState(false);
 
@@ -6067,9 +6738,12 @@ export function Main() {
     }, [triggerEvent]);
 
     return &lt;div className="audio-stream-components" style={{ display: 'none' }}>
-        {audioClientStreams ? Array.from(audioClientStreams.keys()).map((clientId) =>
-            &lt;AudioStreamComponent key={clientId} clientId={clientId} muteAllOtherClients={muteAllOtherClients} />
-        ) : null}
+        {clientIdsOf(audioClientStreams).map((clientId) =>
+            &lt;AudioStreamComponent key={AUDIO_STREAM_KEY + clientId} streamKey={AUDIO_STREAM_KEY} clientId={clientId} muteAllOtherClients={muteAllOtherClients} />
+        )}
+        {clientIdsOf(screenClientStreams).map((clientId) =>
+            &lt;AudioStreamComponent key={SCREEN_STREAM_KEY + clientId} streamKey={SCREEN_STREAM_KEY} clientId={clientId} muteAllOtherClients={muteAllOtherClients} />
+        )}
     &lt;/div>;
 }
 </code-fragment></wpm-package></code-folder><code-folder name="Shape Types"><wpm-package id="Document" name="Document"><code-fragment data-type="wpm/descriptor"><wpm-descriptor>{
@@ -6083,7 +6757,7 @@ export function Main() {
         "codestrates-repos editor_monaco"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="dynamic-shape-component" data-type="text/javascript+babel" name="Document Shape">import React from 'react';
 const { useRef, useState, useCallback, useEffect } = React;
@@ -6477,7 +7151,7 @@ class DocumentShapeTool extends BaseBoxShapeTool {
 }
 
 export const Main = DocumentShapeTool;
-</code-fragment><code-fragment class="helpers" data-type="text/javascript+babel" name="Document Helper">import React from 'react';
+</code-fragment><code-fragment class="helpers" data-type="text/javascript+babel" module name="Document Helper">import React from 'react';
 import { createShapeId } from 'tldraw';
 
 export const DEFAULT_DOCUMENT_NAME = 'New Document';
@@ -6678,7 +7352,7 @@ export function Main() {
         &lt;/TldrawUiMenuGroup>
     );
 }
-</code-fragment><code-fragment class="react-preview-editor" data-type="text/javascript+babel" name="React Preview Editor">import React from 'react';
+</code-fragment><code-fragment class="react-preview-editor" data-type="text/javascript+babel" module name="React Preview Editor">import React from 'react';
 const { useEffect, useMemo, useRef, useState } = React;
 
 function getRenderableOutput(requiredModule) {
@@ -7457,7 +8131,7 @@ export function ReactDocumentEditor({ fragment }) {
         "#CanvasHelpers"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="dynamic-shape-component" data-type="text/javascript+babel" name="Widget Shape">import React from 'react';
 const { useState, useEffect, useCallback, useRef } = React;
@@ -8440,7 +9114,7 @@ export function Main() {
         "#VideoStreamManager"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="dynamic-shape-component" data-type="text/javascript+babel" name="Video Stream Shape">import { createMediaStreamShape } from '#MediaStreamShapeFactory .media-stream-shape-factory';
 import { useVideoStreamSharing, useVideoClientStreams, useVideoClientNames, STREAM_KEY } from '#VideoStreamManager .default';
@@ -8496,7 +9170,7 @@ export const Main = VideoStreamShapeTool;
         "#ScreenStreamManager"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="dynamic-shape-component" data-type="text/javascript+babel" name="Screen Stream Shape">import { createMediaStreamShape } from '#MediaStreamShapeFactory .media-stream-shape-factory';
 import { useScreenStreamSharing, useScreenClientStreams, useScreenClientNames, STREAM_KEY } from '#ScreenStreamManager .default';
@@ -8556,20 +9230,38 @@ export const Main = ScreenStreamShapeTool;
 <wpm-descriptor>{
     "description": "Shared tldraw shape factory and styles for media streams.",
     "dependencies": [
-        "#CoreHelpers"
+        "#CoreHelpers",
+        "#StundUser",
+        "#StreamManager"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
-</wpm-descriptor></code-fragment><code-fragment class="media-stream-shape-factory" data-type="text/javascript+babel" name="Media Stream Shape Factory">import React from 'react';
-const { useEffect, useRef, useMemo } = React;
+</wpm-descriptor></code-fragment><code-fragment class="media-stream-shape-factory" data-type="text/javascript+babel" module name="Media Stream Shape Factory">import React from 'react';
+const { useEffect, useRef, useMemo, useCallback } = React;
 import { T, useEditor, HTMLContainer, BaseBoxShapeUtil, stopEventPropagation } from 'tldraw';
 
 import { useGlobalEvents } from '#CoreHelpers .global-events';
+import { getClientStream } from '#StreamManager .default';
+import { getStundUser } from '#StundUser .stund-user';
 
 
 
 const DEFAULT_SIZE = 300;
+
+const asMap = (value) => (value instanceof Map ? value : new Map());
+
+// A shape whose streamer has been gone this long is cleared. Longer than a
+// reconnect, which moves the share to a new clientId within seconds.
+const STALE_SHAPE_TIMEOUT_MS = 60000;
+const STALE_SHAPE_CHECK_INTERVAL_MS = 10000;
+
+// One client clears stale shapes so they are not all written at once: the
+// one with the lowest clientId, which every client agrees on.
+const isStaleShapeCleaner = () => {
+    const clientIds = Array.isArray(webstrate.clients) ? webstrate.clients.slice().sort() : [];
+    return clientIds.length > 0 && clientIds[0] === webstrate.clientId;
+};
 
 
 
@@ -8609,40 +9301,57 @@ export function createMediaStreamShape(config) {
     function MediaStreamComponent({ shape, isEditing }) {
         const editor = useEditor();
         const videoRef = useRef();
+        const playOnClickRef = useRef(null);
         const [startStreamSharing, stopStreamSharing] = config.hooks.useStreamSharing();
-        const clientStreams = config.hooks.useClientStreams();
-        const clientNames = config.hooks.useClientNames();
+        const clientStreams = asMap(config.hooks.useClientStreams());
+        const clientNames = asMap(config.hooks.useClientNames());
         const { subscribeEvent } = useGlobalEvents();
 
-        const updateMediaStream = async () => {
+        const updateMediaStream = useCallback(async () => {
+            const videoElement = videoRef.current;
+            if (!videoElement) return;
             if (!shape.props.client) {
-                videoRef.current.srcObject = null;
+                videoElement.srcObject = null;
                 return;
             }
 
-            const mediaStream = window.clientStreams?.get(config.streamKey + shape.props.client);
-            videoRef.current.srcObject = mediaStream?.active ? mediaStream : null;
+            // Bind the stream even if it is not active yet: remote tracks can
+            // arrive a moment later, and nothing would retry the binding.
+            const mediaStream = getClientStream(config.streamKey, shape.props.client);
+            if (videoElement.srcObject !== mediaStream) {
+                videoElement.srcObject = mediaStream;
+            }
 
-            if (!videoRef.current.srcObject) return;
+            if (!videoElement.srcObject || !videoElement.paused) return;
 
             try {
-                await videoRef.current.play();
+                await videoElement.play();
                 console.log('MediaStreamComponent: video playback started successfully');
             } catch (error) {
+                // One pending click handler per element, however often this runs.
+                if (playOnClickRef.current) return;
                 console.warn('MediaStreamComponent: autoplay failed, will play on user interaction:', error);
 
-                // Add click handler to play video if autoplay fails
                 const playOnClick = async () => {
                     try {
-                        await videoRef.current.play();
-                        document.querySelector('#app-root').removeEventListener('click', playOnClick);
+                        await videoElement.play();
+                        removePlayOnClick();
                     } catch (e) {
                         console.error('MediaStreamComponent: play on click failed:', e);
                     }
                 };
-                document.querySelector('#app-root').addEventListener('click', playOnClick);
+                playOnClickRef.current = playOnClick;
+                document.querySelector('#app-root')?.addEventListener('click', playOnClick);
             }
+        }, [shape.props.client]);
+
+        const removePlayOnClick = () => {
+            if (!playOnClickRef.current) return;
+            document.querySelector('#app-root')?.removeEventListener('click', playOnClickRef.current);
+            playOnClickRef.current = null;
         };
+
+        useEffect(() => removePlayOnClick, []);
 
         useEffect(() => {
             const unsubscribe = subscribeEvent('stream-added-' + config.streamKey, (event) => {
@@ -8652,41 +9361,94 @@ export function createMediaStreamShape(config) {
                 }
             });
             return () => unsubscribe();
-        }, [subscribeEvent]);
+        }, [subscribeEvent, shape.props.client, updateMediaStream]);
 
+        // Also re-resolve when the shared map changes (e.g. a streamer
+        // reconnected and its entry moved to a new clientId).
         useEffect(() => {
             updateMediaStream();
-        }, [shape.props.client, editor]);
+        }, [updateMediaStream, clientStreams, editor]);
 
+        // The shape is shared, so only the streamer's own page changes its
+        // selection: clear it when the share stops, follow a new clientId
+        // after a reconnect. A missing stream elsewhere just shows the
+        // placeholder instead of clearing the shape for everyone.
         useEffect(() => {
-            if (!shape.props.client) return;
-            if (!clientStreams.has(shape.props.client)) {
-                // Check window.clientStreams as fallback for streams that haven't propagated to DOM state yet
-                const stream = window.clientStreams?.get(config.streamKey + shape.props.client);
-                if (!stream || !stream.active) {
-                    editor.updateShape({
-                        id: shape.id,
-                        type: config.shapeType,
-                        props: {
-                            client: '',
-                            username: ''
-                        }
-                    });
+            const unsubscribeRemoved = subscribeEvent('local-stream-removed-' + config.streamKey, (event) => {
+                if (!shape.props.client || shape.props.client !== event.clientId) return;
+                editor.updateShape({
+                    id: shape.id,
+                    type: config.shapeType,
+                    props: {
+                        client: '',
+                        username: ''
+                    }
+                });
+            });
+            const unsubscribeChanged = subscribeEvent('stream-client-changed-' + config.streamKey, (event) => {
+                if (!shape.props.client || shape.props.client !== event.previousClientId) return;
+                editor.updateShape({
+                    id: shape.id,
+                    type: config.shapeType,
+                    props: {
+                        client: event.clientId
+                    }
+                });
+            });
+            return () => {
+                unsubscribeRemoved();
+                unsubscribeChanged();
+            };
+        }, [subscribeEvent, editor, shape.id, shape.props.client]);
+
+        // Clear the shape once its streamer has left for good: not connected,
+        // not in the shared map and no live stream, for the whole timeout.
+        const clientStreamsRef = useRef(clientStreams);
+        clientStreamsRef.current = clientStreams;
+        useEffect(() => {
+            const clientId = shape.props.client;
+            if (!clientId) return;
+
+            let missingSince = null;
+            const checkStale = () => {
+                const present = (webstrate.clients || []).includes(clientId)
+                    || clientStreamsRef.current.has(clientId)
+                    || getClientStream(config.streamKey, clientId)?.active;
+                if (present) {
+                    missingSince = null;
+                    return;
                 }
-            }
-        }, [clientStreams, shape.props.client]);
+                missingSince ??= Date.now();
+                if (Date.now() - missingSince &lt; STALE_SHAPE_TIMEOUT_MS || !isStaleShapeCleaner()) return;
+
+                console.log('MediaStreamComponent: clearing shape of departed client', clientId);
+                editor.updateShape({
+                    id: shape.id,
+                    type: config.shapeType,
+                    props: {
+                        client: '',
+                        username: ''
+                    }
+                });
+            };
+
+            checkStale();
+            const intervalId = setInterval(checkStale, STALE_SHAPE_CHECK_INTERVAL_MS);
+            return () => clearInterval(intervalId);
+        }, [editor, shape.id, shape.props.client]);
 
 
 
         const startSharingButtonCallback = async () => {
             console.log(`MediaStreamComponent: Starting ${config.labels.streamName} sharing...`);
-            await startStreamSharing();
+            const stream = await startStreamSharing();
+            if (!stream) return;
             editor.updateShape({
                 id: shape.id,
                 type: config.shapeType,
                 props: {
                     client: webstrate.clientId,
-                    username: webstrate.user.displayName || 'Anonymous'
+                    username: getStundUser().displayName
                 }
             });
         };
@@ -8698,6 +9460,7 @@ export function createMediaStreamShape(config) {
 
         const restartStreamButtonCallback = async () => {
             console.log(`MediaStreamComponent: Restarting ${config.labels.streamName} for client:`, shape.props.client);
+            if (videoRef.current) videoRef.current.srcObject = null;
             updateMediaStream();
         };
 
@@ -8712,12 +9475,12 @@ export function createMediaStreamShape(config) {
                 onPointerDown={stopEventPropagation}
                 onPointerMove={stopEventPropagation}>
 
-                {shape.props.client !== webstrate.clientId && !clientStreams.has(webstrate.clientId) ? &lt;button className="button primary" onClick={startSharingButtonCallback} onTouchEnd={startSharingButtonCallback} title={config.labels.shareTitle}>
+                {shape.props.client !== webstrate.clientId && !clientStreams.has(webstrate.clientId) ? &lt;button className="button primary" onClick={startSharingButtonCallback} title={config.labels.shareTitle}>
                     &lt;span className="icon material-icons">{config.icons.share}&lt;/span>
                     &lt;span>{config.labels.share}&lt;/span>
                 &lt;/button> : null}
 
-                {shape.props.client === webstrate.clientId ? &lt;button className="button danger" onClick={stopSharingButtonCallback} onTouchEnd={stopSharingButtonCallback} title={config.labels.stopTitle}>
+                {shape.props.client === webstrate.clientId ? &lt;button className="button danger" onClick={stopSharingButtonCallback} title={config.labels.stopTitle}>
                     &lt;span className="icon material-icons">{config.icons.stop}&lt;/span>
                     &lt;span>{config.labels.stop}&lt;/span>
                 &lt;/button> : null}
@@ -8728,7 +9491,7 @@ export function createMediaStreamShape(config) {
                     )}
                 &lt;/div>
                 {shape.props.client ? &lt;>
-                    &lt;button className="button" onClick={restartStreamButtonCallback} onTouchEnd={restartStreamButtonCallback} title={config.labels.restartTitle}>
+                    &lt;button className="button" onClick={restartStreamButtonCallback} title={config.labels.restartTitle}>
                         &lt;span className="icon material-icons">{config.icons.restart}&lt;/span>
                         &lt;span>{config.labels.restart}&lt;/span>
                     &lt;/button>
@@ -8947,7 +9710,7 @@ export function createMediaStreamShape(config) {
     "description": "Core button bar actions and shared controls.",
     "dependencies": [],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="dynamic-button-bar-component" data-type="text/javascript+babel" name="Button Bar Basics">import React from 'react';
 const { useEffect, useState } = React;
@@ -9027,8 +9790,17 @@ export function Main() {
     "icon_128.png",
     "icon_32.png"
   ],
-  "version": "0.1.0"
-}</wpm-descriptor></code-fragment><code-fragment data-type="text/markdown" name="Changelog">## 0.1.0 (2026-11-03)
+  "version": "0.2.0"
+}</wpm-descriptor></code-fragment><code-fragment data-type="text/markdown" name="Changelog">## 0.2.0 (2026-12-17)
+
+- TURN server support for streaming on restricted networks
+- Stund users with customizable display names and distinct cursor colors
+- Various streaming-related bugfixes
+- Removed embedded fragment file sync package
+- Removed embedded Babel fragment
+
+
+## 0.1.0 (2026-11-03)
 
 - Initial Version
 </code-fragment><code-fragment class="dynamic-gui-component" data-type="text/javascript+babel" name="Stund Info">import React from 'react';
@@ -9543,6 +10315,7 @@ export function Main() {
 </code-fragment><code-fragment class="state-transfer" data-type="text/javascript+babel" name="Stund State Transfer">import { zipSync, unzipSync, strFromU8, strToU8 } from 'fflate';
 import { setDOMState } from '#CoreHelpers .dom-store';
 import { safeJsonParse, readLastJsonObject } from '#CoreHelpers .string-utils';
+import { triggerGlobalEvent } from '#CoreHelpers .global-events';
 import {
     DEFAULT_SESSION_HISTORY_SERVER,
     normalizeSessionHistoryServerUrl
@@ -10187,7 +10960,7 @@ function applyCanvasRecords(records, schema = null) {
         fragment.appendChild(recordElement);
     });
 
-    window.dispatchEvent(new Event(CANVAS_STATE_REPLACING_EVENT));
+    triggerGlobalEvent(CANVAS_STATE_REPLACING_EVENT);
     canvasElement.replaceChildren(fragment);
     setDOMState(CANVAS_RELOAD_COUNTER_KEY, crypto.randomUUID(), DEFAULT_STORE_ID, false);
 
@@ -10761,9 +11534,9 @@ iconLink.setAttribute('href', 'favicon.ico');
         "#SlopScript"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
-</wpm-descriptor></code-fragment><code-fragment class="default dynamic-gui-component" data-type="text/javascript+babel" name="Model Manager">import React from 'react';
+</wpm-descriptor></code-fragment><code-fragment class="default dynamic-gui-component" data-type="text/javascript+babel" module name="Model Manager">import React from 'react';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useWebstrateCookieState } from '#CoreHelpers .webstrate-cookie-store';
 
@@ -11635,9 +12408,11 @@ export function Main() {
 }
 </code-fragment></wpm-package><wpm-package id="SessionHistoryManager" name="SessionHistoryManager"><code-fragment data-type="wpm/descriptor"><wpm-descriptor>{
     "description": "Session history controls and lifecycle management.",
-    "dependencies": [],
+    "dependencies": [
+        "#StundUser"
+    ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="dynamic-gui-component" data-type="text/javascript+babel" name="Session History Manager">import React from 'react';
 const { useState, useEffect, useRef } = React;
@@ -11646,6 +12421,7 @@ import { useTransientDOMState } from '#CoreHelpers .dom-store';
 import { useCookieState } from '#CoreHelpers .cookie-store';
 import { Dialog, DialogHeader, DialogToggleRow, Section } from '#Dialog .default';
 import { useSession, useSessionModel, resolveSchemaRefs } from '#SessionHistory .default';
+import { useStundUser } from '#StundUser .stund-user';
 
 
 const PROCESSOR_FRAGMENT_CONTAINER_ID = 'processor-fragments';
@@ -11836,6 +12612,89 @@ function HistoryServerField({
             &lt;/div>
         &lt;/div>
     );
+}
+
+function UserSettings({ sessionJoined, busy }) {
+    const [user, setUserName] = useStundUser();
+    const customName = user.isCustom ? user.displayName : '';
+    const [draftName, setDraftName] = useState(customName);
+    const inputFocusedRef = useRef(false);
+    const skipNextBlurCommitRef = useRef(false);
+    const disabled = sessionJoined || busy;
+
+    useEffect(() => {
+        if (!inputFocusedRef.current) {
+            setDraftName(customName);
+        }
+    }, [customName]);
+
+    // An empty name resets to the Webstrates user or the guest identity.
+    const commitName = (name) => {
+        const trimmedName = name.trim();
+        setDraftName(trimmedName);
+        if (trimmedName === customName) return;
+        setUserName(trimmedName).catch((error) => {
+            console.error('Failed to set the Stund user name:', error);
+        });
+    };
+
+    return &lt;>
+        &lt;div className="session-history-server-setting session-history-user-name-setting">
+            &lt;label className="info-label" htmlFor="session-history-user-name-input">Display Name&lt;/label>
+            &lt;div className="session-history-server-input-container">
+                &lt;div className="session-history-user-name-row">
+                    &lt;input
+                        id="session-history-user-name-input"
+                        className="session-history-server-input"
+                        type="text"
+                        value={draftName}
+                        placeholder={user.isCustom ? 'Your Name' : user.displayName}
+                        disabled={disabled}
+                        title={sessionJoined ? 'Disconnect From the Session to Change Your Name' : 'Display Name'}
+                        onFocus={() => {
+                            inputFocusedRef.current = true;
+                        }}
+                        onChange={(event) => {
+                            setDraftName(event.target.value);
+                        }}
+                        onBlur={() => {
+                            inputFocusedRef.current = false;
+                            if (skipNextBlurCommitRef.current) {
+                                skipNextBlurCommitRef.current = false;
+                                return;
+                            }
+                            commitName(draftName);
+                        }}
+                        onKeyDown={(event) => {
+                            if (event.key === 'Enter') {
+                                event.currentTarget.blur();
+                            } else if (event.key === 'Escape') {
+                                skipNextBlurCommitRef.current = true;
+                                setDraftName(customName);
+                                event.currentTarget.blur();
+                            }
+                        }}
+                    />
+                    &lt;button
+                        type="button"
+                        className="dialog-action-button"
+                        disabled={disabled || !user.isCustom}
+                        title="Reset to Default Name"
+                        onClick={() => commitName('')}
+                    >
+                        Reset
+                    &lt;/button>
+                &lt;/div>
+                {sessionJoined && &lt;span className="session-history-user-hint">Disconnect from the session to change your name.&lt;/span>}
+            &lt;/div>
+        &lt;/div>
+        &lt;div className="session-info-row">
+            &lt;span className="info-label">User ID&lt;/span>
+            &lt;div className="session-id-details">
+                &lt;span className="session-id">{user.userId}&lt;/span>
+            &lt;/div>
+        &lt;/div>
+    &lt;/>;
 }
 
 function ProcessorList() {
@@ -12585,6 +13444,18 @@ export function Main() {
         &lt;DialogHeader title="Activity Session" icon="history" onClose={() => setVisible(false)} />
 
         &lt;Section
+            className="user-section"
+            title="Stund User"
+            color="#7e57c2"
+            collapsable
+            collapsedByDefault
+        >
+            &lt;p className="section-description">Set the name shown on your canvas cursor, in chats and streams, and in session history. Without a name, your Webstrates user or a generated guest identity is used. The name is stored for your Webstrates user, or in this browser when not logged in. Access tokens belong to your user ID, so changing the display name requires generating a new access token.&lt;/p>
+
+            &lt;UserSettings sessionJoined={sessionJoined} busy={busy} />
+        &lt;/Section>
+
+        &lt;Section
             className="session-info-section"
             title="Session"
             color="#42a5f5"
@@ -12633,7 +13504,7 @@ export function Main() {
                     className="dialog-action-button toggle-button"
                     onClick={createSession}
                     disabled={sessionJoined || busy || !hasAccessToken}
-                    title="Create and Join New Session"
+                    title={hasAccessToken ? 'Create and Join New Session' : 'Generate an Access Token First to Create a Session'}
                 >
                     Create and Join New Session
                 &lt;/button>
@@ -12641,7 +13512,7 @@ export function Main() {
                     className="dialog-action-button toggle-button"
                     onClick={joinSession}
                     disabled={sessionJoined || busy || !hasAccessToken || !sessionId}
-                    title="Join Existing Session"
+                    title={hasAccessToken ? 'Join Existing Session' : 'Generate an Access Token First to Join a Session'}
                 >
                     Join Existing Session
                 &lt;/button>
@@ -12702,12 +13573,37 @@ export function Main() {
         &lt;Section
             className="events-section"
             title="Traces"
-            color="#78909c"
+            color="#26a69a"
             collapsable
         >
             &lt;p className="section-description">Inspect or export traces collected by the current session. Display settings are local.&lt;/p>
 
             &lt;EventList />
+        &lt;/Section>
+
+        &lt;Section
+            className="help-section"
+            title="Help"
+            color="#9e9e9e"
+            collapsable
+            collapsedByDefault
+        >
+            &lt;p className="section-description">How access tokens and activity sessions work together.&lt;/p>
+
+            &lt;ol className="session-history-help-list">
+                &lt;li>
+                    &lt;strong>Choose Your Name First.&lt;/strong> Set your display name in the Stund User section before generating a token. The access token is issued for the user identity derived from this name, so it only works for that name. Changing the name later requires generating a new token.
+                &lt;/li>
+                &lt;li>
+                    &lt;strong>Generate the Access Token.&lt;/strong> Enter the password provided by your administrator in the Access Token field and select Generate Token. The password is only sent to the history server to log in; it is never stored. Only the resulting token is saved in this browser, per history server and user.
+                &lt;/li>
+                &lt;li>
+                    &lt;strong>Create or Join a Session.&lt;/strong> With a valid token you can create a new session or join the existing one. Tokens expire or can be rejected by the server; in that case, generate a new one. Use Replace or Remove to change or delete the saved token.
+                &lt;/li>
+                &lt;li>
+                    &lt;strong>More Reliable Connections.&lt;/strong> Joining a session with a token also activates the session's ICE servers (STUN/TURN). They are used for audio and video connections and make them more reliable, especially across restrictive networks and firewalls.
+                &lt;/li>
+            &lt;/ol>
         &lt;/Section>
     &lt;/Dialog>;
 }
@@ -13190,6 +14086,32 @@ export function Main() {
         }
     }
 
+    .session-history-user-name-setting {
+        border-color: #D1C4E9;
+
+        .session-history-user-name-row {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+        }
+
+        input.session-history-server-input {
+            flex: 1;
+            min-width: 0;
+            font-family: inherit;
+
+            &:focus {
+                border-color: #7E57C2 !important;
+                box-shadow: 0 0 0 2px rgba(126, 87, 194, 0.15);
+            }
+        }
+
+        .session-history-user-hint {
+            font-size: 12px;
+            color: #757575;
+        }
+    }
+
     .toggle-button-group {
         display: flex;
         flex-wrap: wrap;
@@ -13444,6 +14366,21 @@ export function Main() {
         }
     }
 
+    .session-history-help-list {
+        margin: 0;
+        padding-left: 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        font-size: 13px;
+        line-height: 1.45;
+        color: #424242;
+
+        strong {
+            color: #212121;
+        }
+    }
+
     .session-history-error {
         margin: 0;
         color: #C62828;
@@ -13475,7 +14412,7 @@ export function Main() {
         "#FragmentRepository"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="dynamic-gui-component" data-type="text/javascript+babel" name="Processor Repository">import { createFragmentRepository } from '#FragmentRepository .default';
 
@@ -13520,7 +14457,7 @@ export function Main() {
         "#FragmentRepository"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="dynamic-gui-component" data-type="text/javascript+babel" name="Widget Repository">import { createFragmentRepository } from '#FragmentRepository .default';
 
@@ -13563,7 +14500,7 @@ export function Main() {
     "description": "Stream center interface for managing active media streams.",
     "dependencies": [],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="dynamic-button-bar-component" data-type="text/javascript+babel" name="Stream Center Component">import React from 'react';
 const { useEffect, useState } = React;
@@ -13581,6 +14518,10 @@ import { useGlobalEvents } from '#CoreHelpers .global-events';
 
 
 
+// The DOM-store maps can be missing until they sync in; never let a read
+// throw, or the error boundary hides the whole stream toolbar.
+const asMap = (value) => (value instanceof Map ? value : new Map());
+
 function ClientAvatar({ clientId, name, type, deactivated = false }) {
     return &lt;div className={`stream-center-client ${type} ${deactivated ? 'deactivated' : ''}`} title={`${name} (${clientId})`}>
         &lt;div className="icon material-icons">{type === 'audio' ? 'mic' : type === 'video' ? 'videocam' : 'screen_share'}&lt;/div>
@@ -13594,14 +14535,14 @@ export function Main() {
     const [, stopScreenStreamSharing] = useScreenStreamSharing();
     const [muteAllOtherClients, setMuteAllOtherClients] = useState(false);
 
-    const audioClientStreams = useAudioClientStreams();
-    const videoClientStreams = useVideoClientStreams();
-    const screenClientStreams = useScreenClientStreams();
+    const audioClientStreams = asMap(useAudioClientStreams());
+    const videoClientStreams = asMap(useVideoClientStreams());
+    const screenClientStreams = asMap(useScreenClientStreams());
 
-    const audioClientNames = useAudioClientNames();
-    const videoClientNames = useVideoClientNames();
-    const screenClientNames = useScreenClientNames();
-    const audioClientIds = audioClientStreams ? Array.from(audioClientStreams.keys()) : [];
+    const audioClientNames = asMap(useAudioClientNames());
+    const videoClientNames = asMap(useVideoClientNames());
+    const screenClientNames = asMap(useScreenClientNames());
+    const audioClientIds = Array.from(audioClientStreams.keys());
     const hasOtherAudioClients = audioClientIds.some((clientId) => clientId !== webstrate.clientId);
     const audioClientListClassName = muteAllOtherClients && hasOtherAudioClients
         ? 'stream-center-client-list stream-center-client-list-deactivated'
@@ -13673,9 +14614,9 @@ export function Main() {
             &lt;div className="icon material-icons">{screenClientStreams.has(webstrate.clientId) ? 'stop_screen_share' : 'screen_share'}&lt;/div>
         &lt;/div>
         &lt;div className="stream-center-client-list">
-            {screenClientStreams ? Array.from(screenClientStreams.keys()).map((clientId) =>
+            {Array.from(screenClientStreams.keys()).map((clientId) =>
                 &lt;ClientAvatar key={clientId} clientId={clientId} name={screenClientNames.get(clientId) || 'Anonymous'} type="screen" />
-            ) : null}
+            )}
         &lt;/div>
     &lt;/>;
 }
@@ -13755,7 +14696,7 @@ export function Main() {
     "description": "Mobile interface layout and interaction controls.",
     "dependencies": [],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment class="dynamic-gui-component" data-type="text/javascript+babel" name="Mobile Interface Component">import React from 'react';
 const { useState, useEffect, useRef } = React;
@@ -14098,9 +15039,9 @@ export function Main() {
         "#Dialog"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
-</wpm-descriptor></code-fragment><code-fragment class="default" data-type="text/javascript+babel" name="Fragment Repository Factory">import React from 'react';
+</wpm-descriptor></code-fragment><code-fragment class="default" data-type="text/javascript+babel" module name="Fragment Repository Factory">import React from 'react';
 import { useState, useEffect, useRef, useCallback } from 'react';
 
 import { useTransientDOMState } from '#CoreHelpers .dom-store';
@@ -15541,13 +16482,14 @@ export function createFragmentRepository(repositoryConfig) {
     "description": "Session history persistence and playback utilities.",
     "dependencies": [
         "#CoreHelpers",
+        "#StundUser",
         "#ImportMapping",
         "#EventSchema"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
-</wpm-descriptor></code-fragment><code-fragment class="api" data-type="text/javascript+babel" name="Session History API">import { buildSessionSpec } from '#SessionHistory .session-spec';
+</wpm-descriptor></code-fragment><code-fragment class="api" data-type="text/javascript+babel" module name="Session History API">import { buildSessionSpec } from '#SessionHistory .session-spec';
 
 export const DEFAULT_SESSION_HISTORY_SERVER = 'https://your-stund-session-server.com';
 
@@ -15788,9 +16730,11 @@ export class SessionHistory {
         });
     }
 }
-</code-fragment><code-fragment class="default" data-type="text/javascript+babel" name="Session History">import { useState, useEffect, useCallback } from 'react';
+</code-fragment><code-fragment class="default" data-type="text/javascript+babel" module name="Session History">import { useState, useEffect, useCallback } from 'react';
 
 import { useDOMState, useTransientDOMState } from '#CoreHelpers .dom-store';
+import { triggerGlobalEvent, subscribeGlobalEvent } from '#CoreHelpers .global-events';
+import { useStundUser } from '#StundUser .stund-user';
 import {
     SessionHistory,
     DEFAULT_SESSION_HISTORY_SERVER,
@@ -15800,8 +16744,9 @@ import {
 
 
 // Connection and credentials are local to this browser, never synchronized.
+const SESSION_HISTORY_LOCAL_CHANGE_EVENT = 'stund-history-local-change';
 const runtime = window.sessionHistory || (window.sessionHistory = {});
-const notify = () => window.dispatchEvent(new Event('stund-history-local-change'));
+const notify = () => triggerGlobalEvent(SESSION_HISTORY_LOCAL_CHANGE_EVENT);
 const reportError = (message) => {
     runtime.error = message;
     notify();
@@ -15828,7 +16773,8 @@ export const useSession = () => {
     const [sessionJoinedFlag, setSessionJoined] = useTransientDOMState('history-session-joined', false);
     const [autoJoinEnabled, setAutoJoinEnabled] = useDOMState('history-session-auto-join', false);
     const [historyServerOverride, setHistoryServerOverride] = useDOMState('history-model-server', '');
-    const entityId = webstrate.user.userId;
+    const [stundUser] = useStundUser();
+    const entityId = stundUser.userId;
     const effectiveHistoryServer = normalizeSessionHistoryServerUrl(historyServerOverride || DEFAULT_SESSION_HISTORY_SERVER);
     const context = JSON.stringify([effectiveHistoryServer, entityId]);
     const tokenState = entityId
@@ -15840,12 +16786,12 @@ export const useSession = () => {
 
     useEffect(() => {
         const update = () => refresh((value) => value + 1);
-        window.addEventListener('stund-history-local-change', update);
+        const unsubscribeLocalChange = subscribeGlobalEvent(SESSION_HISTORY_LOCAL_CHANGE_EVENT, update);
         window.addEventListener('focus', update);
         document.addEventListener('visibilitychange', update);
         const timer = setInterval(update, 30000);
         return () => {
-            window.removeEventListener('stund-history-local-change', update);
+            unsubscribeLocalChange();
             window.removeEventListener('focus', update);
             document.removeEventListener('visibilitychange', update);
             clearInterval(timer);
@@ -16162,13 +17108,300 @@ export function buildSessionSpec(defaultSpec) {
     });
     return spec;
 }
+</code-fragment><code-fragment class="ice-config" data-type="text/javascript+babel" name="Peer Connection ICE Config">// Merges the meeting's STUN/TURN servers into webstrate.config.peerConnectionConfig.
+// See README.md in this package for the full behavior.
+
+import { triggerGlobalEvent, subscribeGlobalEvent } from '#CoreHelpers .global-events';
+
+const SESSION_HISTORY_LOCAL_CHANGE_EVENT = 'stund-history-local-change';
+const APPLY_MARGIN_MS = 60000;
+const MIN_REFRESH_MS = 30000;
+const MAX_REFRESH_MS = 300000;
+const RETRY_AFTER_FAILURE_MS = 65000;
+const ANNOUNCE_GRACE_MS = 5000;
+
+export const ICE_SERVERS_APPLIED_EVENT = 'stund-ice-servers-applied';
+
+// Page-lifetime state on the window so it survives re-evaluation of this fragment.
+if (!window.peerConnectionICEState) {
+    window.peerConnectionICEState = {
+        appliedKeys: new Set(), // canonical keys of every entry we applied
+        stundServers: [], // entries from the latest successful fetch
+        configured: false, // whether peerConnectionConfig is writable on this page
+        started: false,
+        warned: false,
+        warnedLegacyClient: false,
+        session: null,
+        timer: null,
+        announceGraceUntil: Date.now() + ANNOUNCE_GRACE_MS,
+        readyPromise: null,
+        readyResolvers: null
+    };
+}
+const state = window.peerConnectionICEState;
+
+const urlsOf = (entry) => (
+    Array.isArray(entry?.urls) ? entry.urls : (entry?.urls ? [entry.urls] : [])
+);
+
+const urlsKey = (entry) => JSON.stringify(urlsOf(entry).slice().sort());
+
+const canonicalKey = (entry) => JSON.stringify({
+    urls: urlsOf(entry).slice().sort(),
+    username: entry?.username ?? null
+});
+
+const hasCredentials = (entry) => typeof entry?.username === 'string' && entry.username !== '';
+
+// coturn short-lived usernames start with their expiry timestamp.
+const expiryOf = (entry) => {
+    const match = /^\s*(\d{9,13})\s*:/.exec(String(entry?.username ?? ''));
+    if (!match) return null;
+    const value = Number(match[1]);
+    return match[1].length > 10 ? value : value * 1000;
+};
+
+const peerConnectionConfig = () => {
+    try {
+        return window.webstrate?.config?.peerConnectionConfig;
+    } catch {
+        return undefined;
+    }
+};
+
+const currentSession = () => window.sessionHistory?.session || null;
+
+// Releases everyone waiting on refreshICEServers, whether or not a list was applied.
+const wakeWaiters = () => {
+    if (state.readyResolvers) {
+        const resolvers = state.readyResolvers;
+        state.readyResolvers = null;
+        state.readyPromise = null;
+        for (const resolve of resolvers) resolve();
+    }
+};
+
+// Announced entries first, then the fetched ones. Returns false when the merge must be retried.
+const applyStundServers = (servers) => {
+    if (!state.configured || !Array.isArray(servers)) return false;
+
+    const config = peerConnectionConfig();
+    if (!config && Date.now() &lt; state.announceGraceUntil) return false;
+
+    const firstApply = state.stundServers.length === 0;
+    state.stundServers = servers;
+
+    const announced = config && Array.isArray(config.iceServers) ? config.iceServers : [];
+    const fetchedUrlSets = new Set(servers.filter(hasCredentials).map(urlsKey));
+    const base = announced.filter((entry) => (
+        !state.appliedKeys.has(canonicalKey(entry))
+        && !(fetchedUrlSets.has(urlsKey(entry)) && !hasCredentials(entry))
+    ));
+    const baseUrlSets = new Set(base.map(urlsKey));
+    const additions = servers.filter((entry) => !baseUrlSets.has(urlsKey(entry)));
+
+    for (const entry of servers) {
+        state.appliedKeys.add(canonicalKey(entry));
+    }
+
+    const iceServers = [...base, ...additions];
+    const changed = JSON.stringify(config?.iceServers ?? []) !== JSON.stringify(iceServers);
+    if (changed) {
+        try {
+            window.webstrate.config.peerConnectionConfig = config
+                ? { ...config, iceServers }
+                : { iceServers };
+        } catch (error) {
+            console.warn('Stund could not apply the session ICE servers:', error?.message ?? error);
+            return false;
+        }
+    }
+    wakeWaiters();
+    if (firstApply || changed) {
+        triggerGlobalEvent(ICE_SERVERS_APPLIED_EVENT);
+    }
+    return true;
+};
+
+const schedule = (delayMs) => {
+    if (state.timer) clearTimeout(state.timer);
+    state.timer = setTimeout(() => {
+        state.timer = null;
+        refreshFromSession();
+    }, Math.max(0, delayMs));
+};
+
+const refreshFromSession = async () => {
+    const session = state.session;
+    if (!session || session.disposed) {
+        wakeWaiters();
+        return;
+    }
+    if (typeof session.requestICEServers !== 'function') {
+        if (!state.warnedLegacyClient) {
+            state.warnedLegacyClient = true;
+            console.warn('Stund: the connected history server does not support requestICEServers; client-to-client streams use the webstrates defaults only.');
+        }
+        wakeWaiters();
+        return;
+    }
+
+    let servers;
+    try {
+        servers = await session.requestICEServers();
+    } catch {
+        wakeWaiters();
+        return;
+    }
+    if (state.session !== session) return;
+
+    if (!Array.isArray(servers) || servers.length === 0) {
+        wakeWaiters();
+        schedule(RETRY_AFTER_FAILURE_MS);
+        return;
+    }
+
+    if (!applyStundServers(servers)) {
+        const waitingForAnnounce = !peerConnectionConfig() && Date.now() &lt; state.announceGraceUntil;
+        if (!waitingForAnnounce) wakeWaiters();
+        schedule(waitingForAnnounce ? 1000 : RETRY_AFTER_FAILURE_MS);
+        return;
+    }
+
+    let refreshIn = MAX_REFRESH_MS;
+    for (const entry of servers) {
+        const expiry = expiryOf(entry);
+        if (expiry !== null) {
+            refreshIn = Math.min(refreshIn, expiry - Date.now() - APPLY_MARGIN_MS);
+        }
+    }
+    schedule(Math.max(MIN_REFRESH_MS, refreshIn));
+};
+
+// Binds the refresh loop to the session the SessionHistory runtime currently holds.
+const driveFromRuntime = () => {
+    const session = currentSession();
+    if (session === state.session) return;
+
+    if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+    }
+    state.session = session;
+    if (!session) {
+        wakeWaiters();
+        return;
+    }
+    refreshFromSession();
+};
+
+/**
+ * Starts keeping the meeting's ICE servers merged into the peer connection config
+ * for the lifetime of the page. Safe to call any number of times.
+ */
+export const startICEServerSync = () => {
+    if (state.started) return;
+    state.started = true;
+
+    try {
+        const descriptor = Object.getOwnPropertyDescriptor(window.webstrate?.config ?? {}, 'peerConnectionConfig');
+        state.configured = !!descriptor && (!!descriptor.set || descriptor.writable === true);
+    } catch {
+        state.configured = false;
+    }
+    if (!state.configured) {
+        if (!state.warned) {
+            state.warned = true;
+            console.warn('Stund: the webstrates peer connection config is not writable on this page; client-to-client streams use the webstrates defaults only.');
+        }
+        return;
+    }
+
+    // Throttled timers can miss a credential refresh while the tab is in the background.
+    const wake = () => {
+        driveFromRuntime();
+        if (state.session && document.visibilityState === 'visible') {
+            refreshFromSession();
+        }
+    };
+    subscribeGlobalEvent(SESSION_HISTORY_LOCAL_CHANGE_EVENT, driveFromRuntime);
+    window.addEventListener('focus', wake);
+    document.addEventListener('visibilitychange', wake);
+    driveFromRuntime();
+};
+
+/**
+ * Fetches the meeting's ICE servers now. Resolves once a list is applied, or as soon
+ * as it is clear none will be (no session, legacy server, empty list, failed fetch).
+ */
+export const refreshICEServers = () => {
+    if (!state.configured) return Promise.resolve();
+    const session = currentSession();
+    if (!session || session.disposed) return Promise.resolve();
+    if (state.readyPromise) return state.readyPromise;
+    state.readyPromise = new Promise((resolve) => {
+        (state.readyResolvers ??= []).push(resolve);
+    });
+    if (state.session !== session) {
+        driveFromRuntime();
+    } else {
+        refreshFromSession();
+    }
+    return state.readyPromise;
+};
+</code-fragment><code-fragment data-type="text/markdown" name="README"># SessionHistory
+
+Connects Stund to a SessionHistoryServer (the history server) for session creation, joining, ingest and playback.
+
+- `Session History API.jsx` (`.api`): loads the server's `session.js` client and manages access tokens and connections.
+- `Session History.jsx` (`.default`): React hooks (`useSession`, `useSessionIngest`, `useSessionModel`, …). The live connection is kept in `window.sessionHistory`, and changes are announced with the `stund-history-local-change` window event.
+- `Session Spec.jsx` (`.session-spec`): builds the session spec used when creating a session.
+- `Peer Connection ICE Config.jsx` (`.ice-config`): adds the meeting's STUN/TURN servers to client-to-client streams (see below).
+
+## Peer Connection ICE Config
+
+Client-to-client streams (webstrates `signalStream`) build their `RTCPeerConnection`s from `webstrate.config.peerConnectionConfig`. On client-isolation networks, the public STUN servers announced by webstrates are not enough, and peers only reach each other through the meeting server's STUN/TURN.
+
+Once `startICEServerSync()` has been called, the module keeps working for the lifetime of the page. `StreamManager` calls it on mount, and further calls do nothing. Whenever a history session is connected, the module asks the server for its **client-facing** ICE servers with `session.requestICEServers()`. These can be coturn short-lived credentials, a TURN API such as Cloudflare, or static entries, but never the server's own NAT-internal servers. The module then merges them into `peerConnectionConfig`:
+
+- **Merge order:** entries announced by webstrates stay first, and the meeting's entries are added after them, deduplicated by `urls`. Entries this module applied earlier are tracked, so rotated credentials replace stale ones instead of piling up.
+- **Sticky config:** webstrates only fills `peerConnectionConfig` while it is unset, so the merged value sticks and later announcements do not overwrite it.
+- **No announcement:** some deployments deliberately announce nothing. After a 5 s grace period, the fetched list is merged onto an empty config.
+- **Refresh:**
+  - The refresh time comes from the expiry embedded in coturn short-lived usernames, clamped to 30 s–300 s.
+  - After a failure, it retries after 65 s, just past the history client's 60 s refusal cache.
+  - On window focus or when the tab becomes visible, it refreshes immediately, because background timers are throttled.
+- **Without a session:** the last applied entries stay in place. Stale relay credentials are simply ignored by ICE, so streaming keeps working.
+
+### API
+
+```js
+import { startICEServerSync, refreshICEServers, ICE_SERVERS_APPLIED_EVENT } from '#SessionHistory .ice-config';
+```
+
+- `startICEServerSync()` starts the refresh loop. Calling it again does nothing.
+- `refreshICEServers()` fetches now and returns a promise. It resolves when a fetched list is applied, or as soon as it is clear none will be: no session, a legacy server, an empty list, a failed fetch, or a page where the config is not writable.
+- `ICE_SERVERS_APPLIED_EVENT` (`'stund-ice-servers-applied'`) is a window event. It is dispatched the first time a list is applied, and whenever the merged list changes.
+
+The module's state lives in `window.peerConnectionICEState`, so it survives the fragment being run again: applied keys, last fetched servers, the bound session, the timer and readiness waiters. The logic itself is only available through the imports above.
+
+### Use in StreamManager
+
+- `StreamManager` calls `startICEServerSync()` on mount.
+- `useStreamSharing` calls `refreshICEServers()` before the permission prompt. Right before registering the stream, it waits for the promise for at most 2.5 s, so a slow or dead history server never blocks a share.
+- `StreamManager` re-registers its `signalStream` listener on `ICE_SERVERS_APPLIED_EVENT`. Re-registering re-requests the streams, so pairs that could not connect with the defaults are rebuilt.
+
+### Compatibility
+
+- A history server without `requestICEServers` produces one console warning, and streams use the webstrates defaults.
+- If `peerConnectionConfig` is not writable on the page, the module logs one console warning and does nothing.
 </code-fragment></wpm-package><wpm-package id="MeetingRecorder" name="MeetingRecorder"><code-fragment data-type="wpm/descriptor"><wpm-descriptor>{
     "description": "Meeting recording orchestration and event capture.",
     "dependencies": [],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
-</wpm-descriptor></code-fragment><code-fragment class="recorder-helpers" data-type="text/javascript+babel" name="Recorder Helpers">import React from 'react';
+</wpm-descriptor></code-fragment><code-fragment class="recorder-helpers" data-type="text/javascript+babel" module name="Recorder Helpers">import React from 'react';
 
 
 // Clean up the shape data so the history models is cleaner and smaller
@@ -16245,54 +17478,71 @@ export const cleanShapesData = (shapes) => {
     return shapes.map(shape => cleanShapeData(shape));
 };
 </code-fragment><code-fragment class="dynamic-gui-component" data-type="text/javascript+babel" name="Stream Recorder">import React from 'react';
-const { useEffect, useRef, useMemo } = React;
+const { useEffect, useRef } = React;
 
 import { useCookieState } from '#CoreHelpers .cookie-store';
-import { useAudioClientStreams, STREAM_KEY as AUDIO_STREAM_KEY } from '#AudioStreamManager .default';
-import { useVideoClientStreams, STREAM_KEY as VIDEO_STREAM_KEY } from '#VideoStreamManager .default';
-import { useScreenClientStreams, STREAM_KEY as SCREEN_STREAM_KEY } from '#ScreenStreamManager .default';
+import { useGlobalEvents } from '#CoreHelpers .global-events';
+import { STREAM_KEY as AUDIO_STREAM_KEY } from '#AudioStreamManager .default';
+import { STREAM_KEY as VIDEO_STREAM_KEY } from '#VideoStreamManager .default';
+import { STREAM_KEY as SCREEN_STREAM_KEY } from '#ScreenStreamManager .default';
 import { useSessionIngest } from '#SessionHistory .default';
 
-function useMediaRecorder({ active, ingest, hasLocalStream, streamKey, ingestType }) {
-    const mediaStreamRef = useRef(null);
-    const ingestStartedRef = useRef(null);
+function useMediaRecorder({ active, ingest, streamKey, ingestType, subscribeEvent }) {
+    const streamRef = useRef(null);
+    const startedRef = useRef(false);
 
     useEffect(() => {
-        if (!ingest || !active || !hasLocalStream) return;
+        if (!ingest || !active) return;
 
-        const runAsync = async () => {
-            mediaStreamRef.current = window.clientStreams?.get(streamKey + webstrate.clientId);
-            if (mediaStreamRef.current?.active) {
-                await ingest.startMediaStream(ingestType, mediaStreamRef.current);
-                ingestStartedRef.current = true;
+        const stop = () => {
+            if (startedRef.current) {
+                ingest?.stopMediaStream(streamRef.current);
             }
+            startedRef.current = false;
+            streamRef.current = null;
         };
 
-        runAsync();
+        const start = (stream) => {
+            if (!stream?.active || streamRef.current) return;
+            streamRef.current = stream;
+            ingest.startMediaStream(ingestType, stream).then(() => {
+                if (streamRef.current === stream) {
+                    startedRef.current = true;
+                } else {
+                    // Stopped while the ingest was starting.
+                    ingest?.stopMediaStream(stream);
+                }
+            }).catch((error) => {
+                if (streamRef.current === stream) streamRef.current = null;
+                console.warn('Stream Recorder: could not start recording:', error?.message ?? error);
+            });
+        };
+
+        const unsubscribeAdded = subscribeEvent('local-stream-added-' + streamKey, (event) => {
+            if (streamRef.current && streamRef.current !== event.stream) stop();
+            start(event.stream);
+        });
+        const unsubscribeRemoved = subscribeEvent('local-stream-removed-' + streamKey, stop);
+
+        // A share that started before this mounted already fired its event.
+        start(window.clientStreams?.get(streamKey + webstrate.clientId));
 
         return () => {
-            if (ingestStartedRef.current) {
-                ingest?.stopMediaStream(mediaStreamRef.current);
-                ingestStartedRef.current = null;
-            }
+            unsubscribeAdded();
+            unsubscribeRemoved();
+            stop();
         };
-    }, [active, hasLocalStream, ingest, ingestType, streamKey]);
+    }, [active, ingest, ingestType, streamKey, subscribeEvent]);
 }
 
 export function Main() {
     const ingest = useSessionIngest();
-    const audioClientStreams = useAudioClientStreams();
-    const videoClientStreams = useVideoClientStreams();
-    const screenClientStreams = useScreenClientStreams();
+    const { subscribeEvent } = useGlobalEvents();
     const [active] = useCookieState('streamRecorderActive', true);
 
-    const hasLocalAudioStream = useMemo(() => audioClientStreams?.has(webstrate.clientId), [audioClientStreams]);
-    const hasLocalVideoStream = useMemo(() => videoClientStreams?.has(webstrate.clientId), [videoClientStreams]);
-    const hasLocalScreenStream = useMemo(() => screenClientStreams?.has(webstrate.clientId), [screenClientStreams]);
-
-    useMediaRecorder({ active, ingest, hasLocalStream: hasLocalAudioStream, streamKey: AUDIO_STREAM_KEY, ingestType: 'user.voice' });
-    useMediaRecorder({ active, ingest, hasLocalStream: hasLocalVideoStream, streamKey: VIDEO_STREAM_KEY, ingestType: 'user.camera' });
-    useMediaRecorder({ active, ingest, hasLocalStream: hasLocalScreenStream, streamKey: SCREEN_STREAM_KEY, ingestType: 'user.screen' });
+    useMediaRecorder({ active, ingest, streamKey: AUDIO_STREAM_KEY, ingestType: 'user.voice', subscribeEvent });
+    useMediaRecorder({ active, ingest, streamKey: VIDEO_STREAM_KEY, ingestType: 'user.camera', subscribeEvent });
+    useMediaRecorder({ active, ingest, streamKey: SCREEN_STREAM_KEY, ingestType: 'user.screen', subscribeEvent });
 
     return &lt;div className="stream-recorder" style={{ display: 'none' }}>&lt;/div>;
 }
@@ -16808,7 +18058,7 @@ export function Main() {
         "codestrates-repos fragment_json"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-fragment data-type="application/json" name="event">{
     "$schema": "http://json-schema.org/draft-07/schema#",
@@ -17340,7 +18590,7 @@ export function Main() {
         "codestrates-repos #js-eval-engine",
         "wpm_js_libs #babel"
     ],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><script name="Reflect" src="https://unpkg.com/reflect-metadata@0.2.2/Reflect.js"></script><code-fragment auto data-type="text/javascript+babel" name="SlopScript Fragment">/*
  *  SlopcriptBabelFragment
@@ -17484,7 +18734,7 @@ Fragment.registerFragmentType(SlopscriptBabelFragment);
 window.SlopScript = {
     connectorStack: []
 }
-</code-fragment><code-fragment class="default" data-type="text/javascript+babel" name="API">import { Slop } from '#SlopScript .decorator-slop';
+</code-fragment><code-fragment class="default" data-type="text/javascript+babel" module name="API">import { Slop } from '#SlopScript .decorator-slop';
 import { Tool } from '#SlopScript .decorator-tool';
 import { js } from '#SlopScript .type-js';
 import { image } from '#SlopScript .type-image';
@@ -18238,7 +19488,7 @@ on the method body and the arguments given.`;
         return new Tool(typeDescription)(new Function('slopFunctionParser', 'return function ' + methodName + '$slopWrapper(...args){return slopFunctionParser.call(this, ...args)}')(slopFunctionParser), context);
     };
 };
-</code-fragment><code-fragment class="decorator-tool" data-type="text/javascript+babel" name="Tool">export function Tool(typeDescription) {
+</code-fragment><code-fragment class="decorator-tool" data-type="text/javascript+babel" module name="Tool">export function Tool(typeDescription) {
     return function (originalMethod, context) {
         // originalMethod: The actual function being decorated.
         // context: An object with metadata about the method.
@@ -18259,7 +19509,7 @@ on the method body and the arguments given.`;
         return originalMethod;
     };
 };
-</code-fragment></code-folder><code-folder name="Types"><code-fragment class="type-js" data-type="text/javascript+babel" name="JS">export class js {
+</code-fragment></code-folder><code-folder name="Types"><code-fragment class="type-js" data-type="text/javascript+babel" module name="JS">export class js {
     static getJSONSchema() {
         return {
             type: 'string',
@@ -18280,7 +19530,7 @@ on the method body and the arguments given.`;
         }
     }
 }
-</code-fragment><code-fragment class="type-image" data-type="text/javascript+babel" name="Image">const DEFAULT_IMAGE_MIME_TYPE = 'image/png';
+</code-fragment><code-fragment class="type-image" data-type="text/javascript+babel" module name="Image">const DEFAULT_IMAGE_MIME_TYPE = 'image/png';
 
 const isDataUrl = (value) => {
     return typeof value === 'string' && value.startsWith('data:image/');
@@ -18525,7 +19775,7 @@ export class image {
         };
     }
 }
-</code-fragment><code-fragment class="type-shape" data-type="text/javascript+babel" name="Shape">const DEFAULT_IMAGE_MIME_TYPE = 'image/png';
+</code-fragment><code-fragment class="type-shape" data-type="text/javascript+babel" module name="Shape">const DEFAULT_IMAGE_MIME_TYPE = 'image/png';
 
 const isDataUrl = (value) => {
     return typeof value === 'string' && value.startsWith('data:image/');
@@ -18538,15 +19788,6 @@ const parseDataUrlMimeType = (dataUrl) => {
 
     const mimeMatch = dataUrl.match(/^data:([^;]+);base64,/i);
     return mimeMatch?.[1] || DEFAULT_IMAGE_MIME_TYPE;
-};
-
-const blobToDataUrl = (blob) => {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(new Error('Failed to read image blob'));
-        reader.readAsDataURL(blob);
-    });
 };
 
 const base64ToBlob = (base64, mimeType = DEFAULT_IMAGE_MIME_TYPE) => {
@@ -18599,6 +19840,38 @@ const cloneJSONValue = (value) => {
     } catch (error) {
         return null;
     }
+};
+
+const INLINE_DATA_URL_PATTERN = /^\s*data:[\w.+-]+\/[\w.+-]+[^,]*,/i;
+const INLINE_BINARY_KEYS = new Set(['imageDataUrl', 'dataUrl', 'imageData', 'blob', 'file']);
+
+// Shape context sent as text must never contain base64 payloads; images travel as attachments instead.
+const stripInlineData = (value) => {
+    if (typeof value === 'string') {
+        return INLINE_DATA_URL_PATTERN.test(value) ? '[data URL omitted]' : value;
+    }
+
+    if (!value || typeof value !== 'object') {
+        return value;
+    }
+
+    if (value instanceof Blob) {
+        return '[binary data omitted]';
+    }
+
+    if (Array.isArray(value)) {
+        return value.map((item) => stripInlineData(item));
+    }
+
+    const sanitizedObject = {};
+    Object.entries(value).forEach(([key, itemValue]) => {
+        if (INLINE_BINARY_KEYS.has(key)) {
+            return;
+        }
+        sanitizedObject[key] = stripInlineData(itemValue);
+    });
+
+    return sanitizedObject;
 };
 
 const assertSingleShapeValue = (value) => {
@@ -18882,7 +20155,7 @@ export class shape {
         const valueForPrompt = {
             type: 'shape',
             ...mapShapeToMetadata(normalizedShape.shape, normalizedShape.shapeRef, normalizedShape.imageAttachment),
-            shape: normalizedShape.shape
+            shape: stripInlineData(normalizedShape.shape)
         };
 
         const attachments = normalizedShape.imageAttachment?.blob instanceof Blob
@@ -18910,19 +20183,12 @@ export class shape {
 
     static async getValueFromJSON(value) {
         assertSingleShapeValue(value);
-        const normalizedShape = await shape.normalizeForPrompt(value, {
-            paramName: 'shape',
-            paramIndex: 0
-        });
-
-        const mappedShape = cloneJSONValue(normalizedShape.shape) || normalizedShape.shape;
-        if (normalizedShape.imageAttachment?.blob instanceof Blob) {
-            mappedShape.imageDataUrl = await blobToDataUrl(normalizedShape.imageAttachment.blob);
-        }
-        return mappedShape;
+        // Image data is resolved on demand from the canvas (asset or screenshot) when the shape
+        // is passed to a model, so the returned shape stays free of inline image payloads.
+        return stripInlineData(normalizeSingleShapeEntry(value, 0));
     }
 }
-</code-fragment></code-folder><code-folder name="Connectors"><code-fragment class="connector" data-type="text/javascript+babel" name="Connector">export class Connector {
+</code-fragment></code-folder><code-folder name="Connectors"><code-fragment class="connector" data-type="text/javascript+babel" module name="Connector">export class Connector {
     static EXECUTION_TYPE = {
         STACK_ENTRY: 'stackEntry',        // An entrypoint that starts a stack layer
         STACK_EXCEPTION: 'stackException',    // An exception was thrown inside a stack frame
@@ -19638,7 +20904,7 @@ export class OpenAIConnector extends Connector {
         };
     }
 }
-</code-fragment><code-fragment class="connector-factory" data-type="text/javascript+babel" name="ConnectorFactory">import { LiteLLMConnector } from '#SlopScript .connector-lite-llm';
+</code-fragment><code-fragment class="connector-factory" data-type="text/javascript+babel" module name="ConnectorFactory">import { LiteLLMConnector } from '#SlopScript .connector-lite-llm';
 import { OpenAIConnector } from '#SlopScript .connector-open-ai';
 import { OllamaConnector } from '#SlopScript .connector-ollama';
 import { getCookie } from '#CoreHelpers .cookie-store';
@@ -19927,9 +21193,9 @@ export function createConnector(model, customOptions = {}) {
         "#SlopScript"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
-</wpm-descriptor></code-fragment><code-fragment class="default" data-type="text/javascript+babel" name="AI Helpers">import { requireConnectorCapability, getConnectorAuthHeaders } from '#SlopScript .connector-factory';
+</wpm-descriptor></code-fragment><code-fragment class="default" data-type="text/javascript+babel" module name="AI Helpers">import { requireConnectorCapability, getConnectorAuthHeaders } from '#SlopScript .connector-factory';
 
 
 
@@ -20617,7 +21883,7 @@ export const generateImageAsset = async (prompt, model, width = 1024, height = 1
         "#EventSchema"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
 </wpm-descriptor></code-fragment><code-folder name="Utils"><code-fragment class="widget-helpers" data-type="text/javascript+babel" name="Widget Helpers">import React from 'react';
 const { useState, useEffect, useRef, useCallback } = React;
@@ -21224,7 +22490,7 @@ export const SharedInput = React.forwardRef(function SharedInput({
         onBlur={handleBlur}
     />;
 });
-</code-fragment><code-fragment class="harness-helpers" data-type="text/javascript+babel" name="Harness Helpers">/**
+</code-fragment><code-fragment class="harness-helpers" data-type="text/javascript+babel" module name="Harness Helpers">/**
  * Fragment Coding Harness
  *
  * Import through '#Agents .harness-helpers'. Each expert creates its harness
@@ -22670,6 +23936,8 @@ Finish by calling resolve with arguments {"result":{"content":"Your user-facing 
 
 - If an expert cannot fulfill a request, explain why and suggest alternatives
 - If the users prompt requires an expert that is not available, inform the user that you cannot fulfill that part of the prompt
+- If an expert returns an empty or failed reply, retry the same expert once with the same instruction (plus any missing context such as shapeContext). If it fails again, tell the user what happened instead of switching to a different strategy or expert
+- Stick to the approach that fits the user's request; do not change strategy between attempts unless the user asks for it
 
 
 ## Tools
@@ -22740,8 +24008,9 @@ Use for questions about:
 
 ### Widget Expert (askWidgetExpert)
 
-The widget expert has access to currently selected widgets on the canvas and can also resolve widgets from shapeContext when available. They can provide details about the widget's name, functionality, and state and can update these based on user requests. You should not attempt to write or combine source code yourself; instead, delegate these tasks to the widget expert.
-You may pass shapeContext when the user refers to specific widget shapes; it may return machine-readable shapeContext with relevant widget shapes.
+The widget expert can read and edit widget source code, names, and state. It does not see the user's selection: it only knows the widgets you pass in shapeContext plus a list of widget names on the canvas. They can provide details about the widget's name, functionality, and state and can update these based on user requests. You should not attempt to write or combine source code yourself; instead, delegate these tasks to the widget expert.
+IMPORTANT: Whenever the user's shapeContext contains Widget shapes (e.g., the user selected a widget or says "this widget"), always forward those Widget shapes unchanged in the shapeContext of askWidgetExpert. Otherwise the widget expert cannot tell which widget is meant.
+It may return machine-readable shapeContext with relevant widget shapes.
 
 Use for questions about:
 
@@ -22753,8 +24022,9 @@ Use for questions about:
 
 If the user provides explicit widget fragment IDs, ask for/derive the corresponding widget shapes so their sourceFragmentId is available through shapeContext before delegating to askWidgetExpert.
 
-Note: The widget expert can only work on existing selected widgets or widgets that can be resolved from shapeContext. To create new widgets you need to ask the canvas expert with write access.
+Note: The widget expert can only work on existing widgets on the canvas, e.g., the ones passed in shapeContext. To create new widgets you need to ask the canvas expert with write access.
 When the user wants widget changes, prefer a single askWidgetExpert call that both inspects the current widget and applies the requested update.
+When the user wants a widget that shows meeting content (e.g., a recap, timeline, or summary widget), ask the widget expert to build it so that it loads the meeting history itself at runtime. Do not gather or summarize meeting content with the History Model Expert as a substitute for building the widget.
 
 
 ### Processor Expert (askProcessorExpert)
@@ -22777,6 +24047,7 @@ When the user wants processor changes, prefer a single askProcessorExpert call t
 
 - If the question spans multiple domains, call multiple experts and combine their insights
 - Always ask one expert at a time
+- When delegating, include the user's explicit instructions and constraints word for word in the question (e.g., "do not look at other widgets", "keep it simple"), so the expert follows them
 - Try to minimize roundtrips to the same expert whenever possible
     - If the user goal is modification, send one complete instruction that allows inspect + change in the same call
     - Avoid unnecessary two-step patterns like "read first, then change" with the same expert
@@ -22862,7 +24133,15 @@ Response: "You're looking at: [description from Canvas Expert]"
 Thinking: User needs up-to-date external information, so this belongs to the Search Expert.
 Action: Ask the Search Expert to search for the latest reliable sources and summarize the update.
 Reply (Search Expert): Recent regulatory updates with source links and publication dates.
-Response: "Here are the latest updates on EU AI regulation: [summary from Search Expert with sources]"`
+Response: "Here are the latest updates on EU AI regulation: [summary from Search Expert with sources]"
+
+
+## Example 9: "Turn this widget into a meeting recap. Don't look at other widgets."
+
+Thinking: The user selected a placeholder widget (it is in shapeContext) and wants it built into a recap widget. This is the widget expert's job; the widget should load meeting history itself, so I do not ask the History Model Expert for content.
+Action: Ask the Widget Expert to turn the selected widget into a meeting recap widget that loads meeting history at runtime, repeating the constraint "do not look at other widgets", and forward the selected Widget shape in shapeContext.
+Reply (Widget Expert): Confirmation that the widget was written and renamed.
+Response: "Turned the widget into a Meeting Recap widget. [Short description from Widget Expert]"`
     }
 }
 </code-fragment><code-fragment data-type="text/slopscript+babel" id="canvas-expert-slop" name="Canvas Expert Slop">import { cleanShapesData } from '#MeetingRecorder .recorder-helpers';
@@ -24048,7 +25327,7 @@ Response: "In the last 5 minutes: Sarah discussed the project timeline, John add
 </code-fragment><code-fragment data-type="text/slopscript+babel" id="widget-expert-slop" name="Widget Expert">import { CanvasExpert } from '#canvas-expert-slop';
 import { HistoryModelExpert } from '#history-model-expert-slop';
 import { getDOMStore, setDOMState } from '#CoreHelpers .dom-store';
-import { createFragmentHarness, harnessToolSchemas } from '#Agents .harness-helpers';
+import { createFragmentHarness, getSourceRevision, harnessToolSchemas } from '#Agents .harness-helpers';
 
 
 
@@ -24104,7 +25383,12 @@ export class WidgetExpert {
         return widgetHarness.applyFragmentPatch(request);
     }
 
-    getWidgetNameMapFromCanvas() {
+    isPlaceholderSource(source) {
+        // Matches the skeleton source that new widget shapes are created with (see Widget Shape.jsx)
+        return source.includes('v1: Widget created') && source.includes('>New Widget&lt;/div>');
+    }
+
+    async getWidgetsFromCanvas() {
         const sourceFragmentIds = [];
         for (const shape of window.tldrawEditor.getCurrentPageShapes() || []) {
             const sourceFragmentId = shape?.props?.sourceFragmentId?.trim() || '';
@@ -24115,7 +25399,7 @@ export class WidgetExpert {
         }
 
         const ids = this.normalizeWidgetFragmentIds(sourceFragmentIds);
-        const nameMap = {};
+        const widgets = {};
         for (const id of ids) {
             let fragment;
             try {
@@ -24123,11 +25407,15 @@ export class WidgetExpert {
             } catch (error) {
                 continue;
             }
-            const name = fragment.element.getAttribute('name') || 'Untitled Widget';
-            nameMap[id] = name;
+            const source = typeof fragment.raw === 'string' ? fragment.raw : '';
+            widgets[id] = {
+                name: fragment.element.getAttribute('name') || 'Untitled Widget',
+                revision: await getSourceRevision(source),
+                isPlaceholder: this.isPlaceholderSource(source)
+            };
         }
 
-        return nameMap;
+        return widgets;
     }
 
 
@@ -24247,13 +25535,13 @@ export class WidgetExpert {
 
 
 
-    getBaseContext() {
-        const widgetNameMap = this.getWidgetNameMapFromCanvas();
-        return { widgetNameMap };
+    async getBaseContext() {
+        const widgets = await this.getWidgetsFromCanvas();
+        return { widgets };
     }
 
     async ask(prompt, shapeContext = []) {
-        const baseContext = this.getBaseContext();
+        const baseContext = await this.getBaseContext();
 
         const reply = await this.widgetSlop(
             prompt,
@@ -24302,12 +25590,12 @@ export class WidgetExpert {
                     type: 'object',
                     description: 'Base context for this expert call.',
                     properties: {
-                        widgetNameMap: {
+                        widgets: {
                             type: 'object',
-                            description: 'The widget name map. Keys are fragment IDs and values are widget names.'
+                            description: 'The widgets on the canvas. Keys are fragment IDs and values are objects with name, current source revision, and isPlaceholder.'
                         }
                     },
-                    required: ['widgetNameMap']
+                    required: ['widgets']
                 }
             },
             required: ['prompt', 'shapeContext', 'baseContext'],
@@ -24338,6 +25626,7 @@ export class WidgetExpert {
 
 You help users understand and modify widgets on the canvas. Widgets are interactive React components defined by source code that can display dynamic content, visualizations, and interactive elements.
 
+
 ## Input
 
 ### prompt
@@ -24353,7 +25642,7 @@ You may also receive a "shapeContext" argument with one or more canvas shapes re
 
 ### baseContext
 
-You also receive a "baseContext" object with a widgetNameMap: A mapping of widget fragment IDs to their current names on the canvas, which can help you identify widgets when users refer to them by name.
+You also receive a "baseContext" object with "widgets": a mapping of widget fragment IDs on the canvas to their current name, source revision, and isPlaceholder flag. Use it to identify widgets when users refer to them by name. isPlaceholder=true means the widget still contains the unchanged skeleton code of a newly created widget.
 
 
 ## Output
@@ -24381,6 +25670,8 @@ You also receive a "baseContext" object with a widgetNameMap: A mapping of widge
 - If the widget source is invalid JSX, explain the issue in simple terms
 - Always ensure "export function Widget" is present
 - Handle missing keys in lists, hook rule violations, and cleanup functions properly
+- If you cannot identify the target widget from shapeContext or baseContext, say so instead of searching for it
+- Never return an empty reply; if you cannot complete the request, explain briefly what is blocking you
 
 
 ## Tools
@@ -24402,7 +25693,7 @@ Discover source IDs, names, and revisions with {"request":{}} or {"request":{"na
 
 #### searchWidgetSource
 
-Locate code with {"request":{"ids":["&lt;widget-fragment-id>"],"pattern":"&lt;text to find>"}}; mode='regex' inside request supports combined patterns.
+Locate code with {"request":{"ids":["&lt;widget-fragment-id>"],"pattern":"&lt;text to find>"}}; mode='regex' inside request supports combined patterns. contextLines must be between 0 and 10.
 
 #### readWidgetSource
 
@@ -24423,7 +25714,13 @@ Use {"request":{"id":"&lt;widget-fragment-id>"}} for validation-only checks; wri
 
 #### writeWidgetSource
 
-Write the entire source with {"request":{"id":"&lt;widget-fragment-id>","source":"&lt;complete source>","expectedRevision":"&lt;revision from read/list>"}}, using the read/list revision.
+Write the entire source with {"request":{"id":"&lt;widget-fragment-id>","source":"&lt;complete source>","expectedRevision":"&lt;revision>"}}, using the revision from baseContext or a previous read/list.
+
+### Creating vs. Changing Widgets
+
+- Creating a new widget (the target has isPlaceholder=true or the user asks for a new widget in it): do not read or search any widget source. Write the complete source directly with writeWidgetSource using the revision from baseContext, then set a fitting name
+- Changing an existing widget: read the relevant parts of the target widget, then edit it
+- Only read other widgets when the user asks to reuse or combine their functionality; the APIs below are complete, so other widgets are not needed as examples
 
 ### getWidgetState / updateWidgetState
 
@@ -24662,12 +25959,13 @@ Response: "Added a counter button to the widget. Click it to increment the count
 
 ## Example 3: "Create a bar chart showing meeting speaker times"
 
-Thinking: User wants a Vega-Lite visualization with meeting data.
-Action: Call getEventTypes to find transcription evnts and then getEventTypeSchema to understand transcript event structure.
+Thinking: User wants a new Vega-Lite visualization with meeting data in the selected placeholder widget, so I write it directly without reading any widget source.
+Action: Call getEventTypes to find transcription events and then getEventTypeSchema to understand transcript event structure.
 Reply (getEventTypeSchema): Schema with speaker, duration fields.
 Action: Create widget code using VegaLite and useSessionModel.
-Action: Read the initial widget revision, then call writeWidgetSource with request={id: target widget fragment id, source: visualization code, expectedRevision: read revision}.
+Action: Call writeWidgetSource with request={id: target widget fragment id, source: visualization code, expectedRevision: revision from baseContext}.
 Reply (writeWidgetSource): Confirmation of write and validation.
+Action: Call updateWidgetName with the widget id and "Speaker Times".
 Response: "Created a bar chart showing speaking time for each participant."
 
 
@@ -25752,6 +27050,7 @@ Use these templates as your canonical starting point when creating or updating p
         "#AIHelpers",
         "#CanvasHelpers",
         "#CoreHelpers",
+        "#StundUser",
         "#ModelManager",
         "webstrate-components-repos #wsc-icon-registry",
         "webstrate-components-repos #MaterialDesignOutlinedIcons",
@@ -25762,9 +27061,9 @@ Use these templates as your canonical starting point when creating or updating p
         "webstrate-components-repos #WebstrateComponents_Tools"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
-</wpm-descriptor></code-fragment><code-fragment auto class="default" data-type="text/javascript+babel" name="AI Chat Component">import React from 'react';
+</wpm-descriptor></code-fragment><code-fragment auto class="default" data-type="text/javascript+babel" module name="AI Chat Component">import React from 'react';
 const { useEffect, useRef, useCallback } = React;
 
 import {
@@ -26052,7 +27351,7 @@ export function AIChatComponent({
         />
     &lt;/div>;
 }
-</code-fragment><code-fragment class="chat-contract" data-type="text/javascript+babel" name="Chat Contract">import { hasImageDataUrl } from '#AIChatComponent .image-context';
+</code-fragment><code-fragment class="chat-contract" data-type="text/javascript+babel" module name="Chat Contract">import { hasImageDataUrl } from '#AIChatComponent .image-context';
 import { extractShapeContextMetadata } from '#AIChatComponent .shape-context';
 
 export const AI_CHAT_DOM_STORE_KEY = 'ai-chat';
@@ -26677,6 +27976,7 @@ const { useState, useEffect, useRef, useCallback } = React;
 
 import { useDOMState } from '#CoreHelpers .dom-store';
 import { useGlobalEvents } from '#CoreHelpers .global-events';
+import { getStundUser } from '#StundUser .stund-user';
 import {
     AI_CHAT_DOM_STORE_KEY,
     AI_CHAT_ENTRY_EVENT,
@@ -27167,11 +28467,13 @@ export function useChatSession({
 
         setEntryImagePreviewsForEntry(userEntryId, imageContextForPrompt);
 
+        const stundUser = getStundUser();
         const userEntry = {
             id: userEntryId,
             type: 'user',
             content: text,
-            author: window.webstrate?.user?.userId || 'User',
+            author: stundUser.userId,
+            authorName: stundUser.displayName,
             timestamp: now.toLocaleTimeString(),
             timestampEpoch: now.getTime(),
             timestampIso: now.toISOString(),
@@ -27869,7 +29171,7 @@ function ChatEntry({ entry, type, menuOverlay, imagePreviews = [], durationMs = 
                 ))}
             &lt;/div>}
             &lt;div className="tagline">
-                &lt;div className="author">{entry.author || ''}&lt;/div>
+                &lt;div className="author" title={entry.author || ''}>{entry.authorName || entry.author || ''}&lt;/div>
                 &lt;div className="timestamp" title={timestampTitle}>
                     {entry.timestamp || ''}
                     {entry.timestamp && durationMs !== null && ` · ${formatReplyDuration(durationMs)}`}
@@ -28083,6 +29385,7 @@ function ChatExportButton({ entries, entryImagePreviews = {} }) {
                     type: sanitizedEntry.type,
                     content: sanitizedEntry.content || '',
                     author: sanitizedEntry.author || '',
+                    authorName: sanitizedEntry.authorName || sanitizedEntry.author || '',
                     timestampIso: sanitizedEntry.timestampIso || null,
                     timestampEpoch: sanitizedEntry.timestampEpoch || null,
                     progress: sanitizedEntry.progress || [],
@@ -29335,7 +30638,7 @@ export function ChatComposer({
         }
     }
 }
-</code-fragment></code-folder><code-folder name="Context"><code-fragment class="image-context" data-type="text/javascript+babel" name="Chat Image Context">export const readFileAsDataUrl = (file) => {
+</code-fragment></code-folder><code-folder name="Context"><code-fragment class="image-context" data-type="text/javascript+babel" module name="Chat Image Context">export const readFileAsDataUrl = (file) => {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => {
@@ -29589,7 +30892,7 @@ export const openImageInNewTab = (imageValue, mimeType = 'image/png') => {
     anchor.click();
     document.body.removeChild(anchor);
 };
-</code-fragment><code-fragment class="shape-context" data-type="text/javascript+babel" name="Chat Shape Context">import { normalizeImageDataUrl } from '#AIChatComponent .image-context';
+</code-fragment><code-fragment class="shape-context" data-type="text/javascript+babel" module name="Chat Shape Context">import { normalizeImageDataUrl } from '#AIChatComponent .image-context';
 
 
 
@@ -30170,6 +31473,51 @@ export const createSelectedShapeContextFromEditor = (editor) => {
         .filter(Boolean);
 };
 
+const INLINE_DATA_URL_PATTERN = /^\s*data:[\w.+-]+\/[\w.+-]+[^,]*,/i;
+const INLINE_BINARY_KEYS = new Set(['imageDataUrl', 'dataUrl', 'imageData', 'blob', 'file']);
+
+/**
+ * Removes inline binary payloads (data URLs, blobs) from a shape context value so
+ * shape context stays plain text and never ships base64 image data to a model.
+ */
+export const stripInlineDataFromShapeValue = (value, seen = new WeakMap()) => {
+    if (typeof value === 'string') {
+        return INLINE_DATA_URL_PATTERN.test(value) ? '[data URL omitted]' : value;
+    }
+
+    if (!value || typeof value !== 'object') {
+        return value;
+    }
+
+    if (typeof Blob !== 'undefined' && value instanceof Blob) {
+        return '[binary data omitted]';
+    }
+
+    if (seen.has(value)) {
+        return seen.get(value);
+    }
+
+    if (Array.isArray(value)) {
+        const sanitizedArray = [];
+        seen.set(value, sanitizedArray);
+        value.forEach((item) => {
+            sanitizedArray.push(stripInlineDataFromShapeValue(item, seen));
+        });
+        return sanitizedArray;
+    }
+
+    const sanitizedObject = {};
+    seen.set(value, sanitizedObject);
+    Object.entries(value).forEach(([key, itemValue]) => {
+        if (INLINE_BINARY_KEYS.has(key)) {
+            return;
+        }
+        sanitizedObject[key] = stripInlineDataFromShapeValue(itemValue, seen);
+    });
+
+    return sanitizedObject;
+};
+
 export const extractShapeContextMetadata = (shapeContext) => {
     const normalizedShapeDescriptors = normalizeAndDedupeShapeDescriptors(shapeContext);
     if (normalizedShapeDescriptors.length &lt; 1) {
@@ -30186,9 +31534,9 @@ export const extractShapeContextMetadata = (shapeContext) => {
                 y: typeof shapeValue.y === 'number' ? shapeValue.y : null,
                 rotation: typeof shapeValue.rotation === 'number' ? shapeValue.rotation : null,
                 opacity: typeof shapeValue.opacity === 'number' ? shapeValue.opacity : null,
-                imageDataUrl: typeof shapeValue.imageDataUrl === 'string' ? shapeValue.imageDataUrl : null,
-                dataUrl: typeof shapeValue.dataUrl === 'string' ? shapeValue.dataUrl : null,
-                props: shapeValue.props && typeof shapeValue.props === 'object' ? shapeValue.props : {}
+                props: shapeValue.props && typeof shapeValue.props === 'object'
+                    ? stripInlineDataFromShapeValue(shapeValue.props)
+                    : {}
             };
         })
         .filter(Boolean);
@@ -30339,13 +31687,14 @@ export function useSpeechInput({ isDisabled, isProcessing, appendPromptText }) {
         "#AIChatComponent",
         "#CanvasHelpers",
         "#CoreHelpers",
+        "#StundUser",
         "#ModelManager",
         "#SlopScript"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }
-</wpm-descriptor></code-fragment><code-fragment class="default dynamic-gui-component" data-type="text/javascript+babel" name="AI Sidebar">import React from 'react';
+</wpm-descriptor></code-fragment><code-fragment class="default dynamic-gui-component" data-type="text/javascript+babel" module name="AI Sidebar">import React from 'react';
 const { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback } = React;
 
 import { createConnector } from '#SlopScript .connector-factory';
@@ -30353,6 +31702,7 @@ import { AIChatComponent, AI_CHAT_DOM_STORE_KEY } from '#AIChatComponent .defaul
 import { useCookieState } from '#CoreHelpers .cookie-store';
 import { useDOMState, deleteDOMState } from '#CoreHelpers .dom-store';
 import { useGlobalEvents } from '#CoreHelpers .global-events';
+import { getStundUser } from '#StundUser .stund-user';
 import { useModel } from '#ModelManager .default';
 import { MainAgent } from '#main-agent-slop';
 
@@ -30599,7 +31949,7 @@ export function Main() {
     // Update active users when switching tabs
     useEffect(() => {
         const clientId = window.webstrate?.clientId;
-        const userId = window.webstrate?.user?.userId || 'anonymous';
+        const userId = getStundUser().userId;
 
         if (!clientId) return;
 
@@ -30788,7 +32138,7 @@ export function Main() {
             id: chatId,
             name: tabName,
             createdAt: Date.now(),
-            ...(tabType === TAB_TYPES.SHARED ? { createdBy: window.webstrate?.user?.userId || 'anonymous' } : {})
+            ...(tabType === TAB_TYPES.SHARED ? { createdBy: getStundUser().userId } : {})
         };
 
         if (tabType === TAB_TYPES.LOCAL) {
@@ -30909,7 +32259,7 @@ export function Main() {
             id: generateTabId(),
             name: NEW_SHARED_CHAT_NAME,
             createdAt: Date.now(),
-            createdBy: window.webstrate?.user?.userId || 'anonymous'
+            createdBy: getStundUser().userId
         };
         setSharedTabs(prev => [...prev, newTab]);
         setActiveTabId(newTab.id);

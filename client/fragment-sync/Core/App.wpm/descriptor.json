@@ -3,11 +3,12 @@
     "dependencies": [
         "#ImportMapping",
         "#CoreHelpers",
+        "#StundUser",
         "codestrates-repos editor_core",
         "codestrates-repos editor_preview",
         "codestrates-repos fragment_js_babel",
         "codestrates-repos fragment_markdown"
     ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }

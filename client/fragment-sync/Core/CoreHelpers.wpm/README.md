@@ -2,12 +2,24 @@
 
 ## Global Events
 
-`useGlobalEvents` provides lightweight app-wide publish/subscribe messaging between React components.
+Lightweight app-wide publish/subscribe messaging between modules and React components. All functions share a single event bus, so use them instead of custom `window.dispatchEvent` events.
 
-- Provider: wrap your app with `GlobalEventProvider` (already done in `Code/Core/App.wpm/App.jsx`)
-- Hook return value: `{ triggerEvent, subscribeEvent }`
-- `triggerEvent(eventName, data)`: emit an event
-- `subscribeEvent(eventName, callback)`: listen to an event, returns `unsubscribe`
+- Plain functions, usable anywhere (also outside React):
+    - `triggerGlobalEvent(eventName, data)`: emit an event
+    - `subscribeGlobalEvent(eventName, callback, options)`: listen to an event, returns `unsubscribe`
+- React hook: `useGlobalEvents()` returns `{ triggerEvent, subscribeEvent }`, which are the same functions
+- Subscribe options: `replayLatest` immediately calls the callback with the latest payload of the event, `consumeReplay` forgets that payload after replaying it
+- `GlobalEventProvider` is kept for compatibility (used in `Code/Core/App.wpm/App.jsx`); the hook also works without it
+
+### Usage outside React:
+
+```js
+import { triggerGlobalEvent, subscribeGlobalEvent } from '#CoreHelpers .global-events';
+
+const unsubscribe = subscribeGlobalEvent('my-event', (payload) => console.log(payload));
+triggerGlobalEvent('my-event', { ok: true });
+unsubscribe();
+```
 
 ### Minimal usage:
 
@@ -49,6 +61,9 @@ The app provides 4 persistence hooks with React `[value, setValue]` APIs.
 - Stores state in DOM under a `dom-store` node (`Map`, arrays, and primitive/object values supported)
 - Syncs updates across components through DOM mutations and across multiple clients
 - Use `useTransientDOMState` for non-persistent DOM state, which is not shared across clients and not persisted on reload
+- A hook without an `initialValue` binds to the key's element as soon as another component or client creates it
+- Writing a `Map` only adds, changes, or removes the entries that differ from the DOM. Entries absent from the written `Map` are still removed, so a page with an outdated `Map` can still delete entries other clients just added
+- For maps that several clients write at the same time, use `mutateDOMMap(key, { set, remove }, storeId = 'default')`. `set` is an iterable of `[key, value]` pairs and `remove` an iterable of keys. It changes only those entries, and `useDOMState` consumers pick up the change through their observers
 
 ### `useCookieState`
 

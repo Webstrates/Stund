@@ -14,6 +14,10 @@ import { useGlobalEvents } from '#CoreHelpers .global-events';
 
 
 
+// The DOM-store maps can be missing until they sync in; never let a read
+// throw, or the error boundary hides the whole stream toolbar.
+const asMap = (value) => (value instanceof Map ? value : new Map());
+
 function ClientAvatar({ clientId, name, type, deactivated = false }) {
     return <div className={`stream-center-client ${type} ${deactivated ? 'deactivated' : ''}`} title={`${name} (${clientId})`}>
         <div className="icon material-icons">{type === 'audio' ? 'mic' : type === 'video' ? 'videocam' : 'screen_share'}</div>
@@ -27,14 +31,14 @@ export function Main() {
     const [, stopScreenStreamSharing] = useScreenStreamSharing();
     const [muteAllOtherClients, setMuteAllOtherClients] = useState(false);
 
-    const audioClientStreams = useAudioClientStreams();
-    const videoClientStreams = useVideoClientStreams();
-    const screenClientStreams = useScreenClientStreams();
+    const audioClientStreams = asMap(useAudioClientStreams());
+    const videoClientStreams = asMap(useVideoClientStreams());
+    const screenClientStreams = asMap(useScreenClientStreams());
 
-    const audioClientNames = useAudioClientNames();
-    const videoClientNames = useVideoClientNames();
-    const screenClientNames = useScreenClientNames();
-    const audioClientIds = audioClientStreams ? Array.from(audioClientStreams.keys()) : [];
+    const audioClientNames = asMap(useAudioClientNames());
+    const videoClientNames = asMap(useVideoClientNames());
+    const screenClientNames = asMap(useScreenClientNames());
+    const audioClientIds = Array.from(audioClientStreams.keys());
     const hasOtherAudioClients = audioClientIds.some((clientId) => clientId !== webstrate.clientId);
     const audioClientListClassName = muteAllOtherClients && hasOtherAudioClients
         ? 'stream-center-client-list stream-center-client-list-deactivated'
@@ -106,9 +110,9 @@ export function Main() {
             <div className="icon material-icons">{screenClientStreams.has(webstrate.clientId) ? 'stop_screen_share' : 'screen_share'}</div>
         </div>
         <div className="stream-center-client-list">
-            {screenClientStreams ? Array.from(screenClientStreams.keys()).map((clientId) =>
+            {Array.from(screenClientStreams.keys()).map((clientId) =>
                 <ClientAvatar key={clientId} clientId={clientId} name={screenClientNames.get(clientId) || 'Anonymous'} type="screen" />
-            ) : null}
+            )}
         </div>
     </>;
 }

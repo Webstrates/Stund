@@ -6,6 +6,7 @@ import { AIChatComponent, AI_CHAT_DOM_STORE_KEY } from '#AIChatComponent .defaul
 import { useCookieState } from '#CoreHelpers .cookie-store';
 import { useDOMState, deleteDOMState } from '#CoreHelpers .dom-store';
 import { useGlobalEvents } from '#CoreHelpers .global-events';
+import { getStundUser } from '#StundUser .stund-user';
 import { useModel } from '#ModelManager .default';
 import { MainAgent } from '#main-agent-slop';
 
@@ -252,7 +253,7 @@ export function Main() {
     // Update active users when switching tabs
     useEffect(() => {
         const clientId = window.webstrate?.clientId;
-        const userId = window.webstrate?.user?.userId || 'anonymous';
+        const userId = getStundUser().userId;
 
         if (!clientId) return;
 
@@ -441,7 +442,7 @@ export function Main() {
             id: chatId,
             name: tabName,
             createdAt: Date.now(),
-            ...(tabType === TAB_TYPES.SHARED ? { createdBy: window.webstrate?.user?.userId || 'anonymous' } : {})
+            ...(tabType === TAB_TYPES.SHARED ? { createdBy: getStundUser().userId } : {})
         };
 
         if (tabType === TAB_TYPES.LOCAL) {
@@ -562,7 +563,7 @@ export function Main() {
             id: generateTabId(),
             name: NEW_SHARED_CHAT_NAME,
             createdAt: Date.now(),
-            createdBy: window.webstrate?.user?.userId || 'anonymous'
+            createdBy: getStundUser().userId
         };
         setSharedTabs(prev => [...prev, newTab]);
         setActiveTabId(newTab.id);

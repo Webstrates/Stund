@@ -3,16 +3,11 @@
 # Get the script's directory
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_FILE="$SCRIPT_DIR/stund/index.html"
-BACKUP_FILE="$SCRIPT_DIR/stund/index.html.bak"
 
 if [ ! -f "$TARGET_FILE" ]; then
     echo "Error: $TARGET_FILE not found"
     exit 1
 fi
-
-# Create backup
-echo "Creating backup: $BACKUP_FILE"
-cp "$TARGET_FILE" "$BACKUP_FILE"
 
 # Clean the file
 echo "Cleaning file: $TARGET_FILE"

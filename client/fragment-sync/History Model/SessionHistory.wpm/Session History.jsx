@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback } from 'react';
 
 import { useDOMState, useTransientDOMState } from '#CoreHelpers .dom-store';
+import { triggerGlobalEvent, subscribeGlobalEvent } from '#CoreHelpers .global-events';
+import { useStundUser } from '#StundUser .stund-user';
 import {
     SessionHistory,
     DEFAULT_SESSION_HISTORY_SERVER,
@@ -10,8 +12,9 @@ import {
 
 
 // Connection and credentials are local to this browser, never synchronized.
+const SESSION_HISTORY_LOCAL_CHANGE_EVENT = 'stund-history-local-change';
 const runtime = window.sessionHistory || (window.sessionHistory = {});
-const notify = () => window.dispatchEvent(new Event('stund-history-local-change'));
+const notify = () => triggerGlobalEvent(SESSION_HISTORY_LOCAL_CHANGE_EVENT);
 const reportError = (message) => {
     runtime.error = message;
     notify();
@@ -38,7 +41,8 @@ export const useSession = () => {
     const [sessionJoinedFlag, setSessionJoined] = useTransientDOMState('history-session-joined', false);
     const [autoJoinEnabled, setAutoJoinEnabled] = useDOMState('history-session-auto-join', false);
     const [historyServerOverride, setHistoryServerOverride] = useDOMState('history-model-server', '');
-    const entityId = webstrate.user.userId;
+    const [stundUser] = useStundUser();
+    const entityId = stundUser.userId;
     const effectiveHistoryServer = normalizeSessionHistoryServerUrl(historyServerOverride || DEFAULT_SESSION_HISTORY_SERVER);
     const context = JSON.stringify([effectiveHistoryServer, entityId]);
     const tokenState = entityId
@@ -50,12 +54,12 @@ export const useSession = () => {
 
     useEffect(() => {
         const update = () => refresh((value) => value + 1);
-        window.addEventListener('stund-history-local-change', update);
+        const unsubscribeLocalChange = subscribeGlobalEvent(SESSION_HISTORY_LOCAL_CHANGE_EVENT, update);
         window.addEventListener('focus', update);
         document.addEventListener('visibilitychange', update);
         const timer = setInterval(update, 30000);
         return () => {
-            window.removeEventListener('stund-history-local-change', update);
+            unsubscribeLocalChange();
             window.removeEventListener('focus', update);
             document.removeEventListener('visibilitychange', update);
             clearInterval(timer);

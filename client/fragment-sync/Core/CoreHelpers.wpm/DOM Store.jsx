@@ -139,18 +139,91 @@ const writeMapToDOM = (store, key, value, persistent) => {
         store.appendChild(mapContainer);
     }
 
-    mapContainer.innerHTML = '';
-
+    // Touch only the entries that change: a full rewrite would delete entries
+    // other clients added after this page last read the map, for everyone.
+    const wanted = new Map();
     value.forEach((val, mapKey) => {
-        const entryElement = document.createElement('dom-entry');
-        entryElement.setAttribute('data-map-entry', '');
-        entryElement.setAttribute('data-entry-key', stringifyJsonValue(mapKey, String(mapKey)));
-        if (persistent) {
-            WPMv2.stripProtection(entryElement);
-        }
-        writeElementValue(entryElement, stringifyJsonValue(val, String(val)));
-        mapContainer.appendChild(entryElement);
+        wanted.set(stringifyJsonValue(mapKey, String(mapKey)), stringifyJsonValue(val, String(val)));
     });
+
+    const existing = new Map();
+    Array.from(mapContainer.children).forEach((entryElement) => {
+        existing.set(entryElement.getAttribute('data-entry-key'), entryElement);
+    });
+
+    for (const [serializedKey, serializedValue] of wanted.entries()) {
+        let entryElement = existing.get(serializedKey);
+        if (!entryElement) {
+            entryElement = createMapEntryElement(serializedKey, persistent);
+            existing.set(serializedKey, entryElement);
+            mapContainer.appendChild(entryElement);
+        }
+        if (readElementValue(entryElement) !== serializedValue) {
+            writeElementValue(entryElement, serializedValue);
+        }
+    }
+
+    for (const [serializedKey, entryElement] of existing.entries()) {
+        if (!wanted.has(serializedKey) && entryElement.parentElement === mapContainer) {
+            mapContainer.removeChild(entryElement);
+        }
+    }
+
+    return mapContainer;
+};
+
+const createMapEntryElement = (serializedKey, persistent) => {
+    const entryElement = document.createElement('dom-entry');
+    entryElement.setAttribute('data-map-entry', '');
+    entryElement.setAttribute('data-entry-key', serializedKey);
+    if (persistent) {
+        WPMv2.stripProtection(entryElement);
+    }
+    return entryElement;
+};
+
+// Upsert (`set`: iterable of [key, value]) and remove (`remove`: iterable of
+// keys) single entries without touching the rest of the shared map.
+const writeDOMMapEntries = (store, key, { set = [], remove = [] }, persistent) => {
+    const entriesToSet = Array.from(set);
+    let mapContainer = store.querySelector(`[data-map-key="${key}"]`);
+    if (!mapContainer) {
+        if (entriesToSet.length === 0) return null;
+        mapContainer = document.createElement('dom-map');
+        mapContainer.setAttribute('data-map-key', key);
+        if (persistent) {
+            WPMv2.stripProtection(mapContainer);
+        }
+        store.appendChild(mapContainer);
+    }
+
+    const existing = new Map();
+    Array.from(mapContainer.children).forEach((entryElement) => {
+        existing.set(entryElement.getAttribute('data-entry-key'), entryElement);
+    });
+
+    for (const mapKey of remove) {
+        const serializedKey = stringifyJsonValue(mapKey, String(mapKey));
+        const entryElement = existing.get(serializedKey);
+        if (entryElement && entryElement.parentElement === mapContainer) {
+            mapContainer.removeChild(entryElement);
+            existing.delete(serializedKey);
+        }
+    }
+
+    for (const [mapKey, val] of entriesToSet) {
+        const serializedKey = stringifyJsonValue(mapKey, String(mapKey));
+        const serializedValue = stringifyJsonValue(val, String(val));
+        let entryElement = existing.get(serializedKey);
+        if (!entryElement) {
+            entryElement = createMapEntryElement(serializedKey, persistent);
+            existing.set(serializedKey, entryElement);
+            mapContainer.appendChild(entryElement);
+        }
+        if (readElementValue(entryElement) !== serializedValue) {
+            writeElementValue(entryElement, serializedValue);
+        }
+    }
 
     return mapContainer;
 };
@@ -306,43 +379,64 @@ export const useDOMState = (key, initialValue = undefined, storeId = 'default', 
     }, [key, storeId]);
 
     useEffect(() => {
-        const store = getOrCreateStore(storeId, persistent);
-        const stableInitialValue = initialValueRef.current;
+        let disposed = false;
+        let elementWatcher = null;
 
-        const isMap = currentValue instanceof Map || stableInitialValue instanceof Map;
-        const isArray = Array.isArray(currentValue) || Array.isArray(stableInitialValue);
+        // Find (or create, when the initial value knows the type) the element
+        // for this key and observe it. Returns null if it does not exist yet.
+        const attach = () => {
+            const store = getOrCreateStore(storeId, persistent);
+            const stableInitialValue = initialValueRef.current;
+            const latestValue = currentValueRef.current;
 
-        let targetElement = null;
-
-        if (isMap) {
-            targetElement = store.querySelector(`[data-map-key="${key}"]`);
-            if (!targetElement && (stableInitialValue !== undefined || currentValue !== undefined)) {
-                const mapToUse = stableInitialValue instanceof Map ? stableInitialValue : currentValue;
-                if (mapToUse instanceof Map) {
-                    targetElement = writeMapToDOM(store, key, mapToUse, persistent);
+            // The kind comes from the existing element, so a consumer without
+            // an initialValue still binds to an element created elsewhere.
+            let targetElement = store.querySelector(`[data-map-key="${key}"]`);
+            let kind = targetElement ? 'map' : null;
+            if (!targetElement) {
+                targetElement = store.querySelector(`[data-array-key="${key}"]`);
+                kind = targetElement ? 'array' : null;
+            }
+            if (!targetElement) {
+                targetElement = store.querySelector(`[data-key="${key}"]`);
+                kind = targetElement ? 'value' : null;
+            }
+            if (!targetElement) {
+                const initialMap = stableInitialValue instanceof Map ? stableInitialValue
+                    : (latestValue instanceof Map ? latestValue : null);
+                if (initialMap) {
+                    targetElement = writeMapToDOM(store, key, initialMap, persistent);
+                    kind = 'map';
+                } else if (Array.isArray(stableInitialValue)) {
+                    targetElement = writeArrayToDOM(store, key, stableInitialValue, persistent);
+                    kind = 'array';
+                } else if (stableInitialValue !== undefined) {
+                    targetElement = writeValueToDOM(store, key, stableInitialValue, persistent);
+                    kind = 'value';
                 }
             }
-        } else if (isArray) {
-            targetElement = store.querySelector(`[data-array-key="${key}"]`);
-            if (!targetElement && stableInitialValue !== undefined) {
-                targetElement = writeArrayToDOM(store, key, stableInitialValue, persistent);
-            }
-        } else {
-            targetElement = store.querySelector(`[data-key="${key}"]`);
-            if (!targetElement && stableInitialValue !== undefined) {
-                targetElement = writeValueToDOM(store, key, stableInitialValue, persistent);
-            }
-        }
+            if (!targetElement || !kind) return null;
 
-        // Set up individual MutationObserver for this element
-        let observer = null;
-        if (targetElement) {
             targetElementRef.current = targetElement;
-            observer = new MutationObserver((mutations) => {
+
+            // Pick up what the element holds right now (it may have been
+            // written by another client before this hook attached).
+            const readCurrent = () => (kind === 'map' ? readMapFromDOM(targetElement)
+                : (kind === 'array' ? readArrayFromDOM(targetElement) : readValueFromDOM(targetElement)));
+            const valueNow = readCurrent();
+            const comparableNow = kind === 'map' ? Array.from(valueNow.entries()) : valueNow;
+            const comparableCurrent = kind === 'map'
+                ? (latestValue instanceof Map ? Array.from(latestValue.entries()) : [])
+                : latestValue;
+            if (JSON.stringify(comparableNow) !== JSON.stringify(comparableCurrent)) {
+                setCurrentValue(valueNow);
+            }
+
+            const elementObserver = new MutationObserver((mutations) => {
                 mutations.forEach((mutation) => {
                     if (mutation.type === 'characterData' || mutation.type === 'childList') {
                         let newValue;
-                        if (isMap) {
+                        if (kind === 'map') {
                             newValue = readMapFromDOM(targetElement);
                             // Compare Maps by converting to JSON
                             const currentEntries = currentValueRef.current instanceof Map
@@ -352,7 +446,7 @@ export const useDOMState = (key, initialValue = undefined, storeId = 'default', 
                             if (JSON.stringify(newEntries) !== JSON.stringify(currentEntries)) {
                                 setCurrentValue(newValue);
                             }
-                        } else if (isArray) {
+                        } else if (kind === 'array') {
                             newValue = readArrayFromDOM(targetElement);
                             if (JSON.stringify(newValue) !== JSON.stringify(currentValueRef.current)) {
                                 setCurrentValue(newValue);
@@ -367,13 +461,35 @@ export const useDOMState = (key, initialValue = undefined, storeId = 'default', 
                 });
             });
 
-            observer.observe(targetElement, MUTATION_OBSERVER_CONFIG);
-            observerRef.current = observer;
+            elementObserver.observe(targetElement, MUTATION_OBSERVER_CONFIG);
+            observerRef.current = elementObserver;
+            return elementObserver;
+        };
+
+        let observer = attach();
+        if (!observer) {
+            // The element does not exist yet (no initialValue and nobody wrote
+            // it so far): attach as soon as it appears instead of staying
+            // undefined until a remount.
+            const watchRoot = document.querySelector(DOM_STORE_PARENT_SELECTOR) || document.body;
+            elementWatcher = new MutationObserver(() => {
+                if (disposed || observer) return;
+                observer = attach();
+                if (observer) {
+                    elementWatcher.disconnect();
+                    elementWatcher = null;
+                }
+            });
+            elementWatcher.observe(watchRoot, { childList: true, subtree: true });
         }
 
         return () => {
+            disposed = true;
             if (observer) {
                 observer.disconnect();
+            }
+            if (elementWatcher) {
+                elementWatcher.disconnect();
             }
             observerRef.current = null;
             targetElementRef.current = null;
@@ -450,6 +566,16 @@ export const getDOMState = (key, storeId = 'default') => {
 export const setDOMState = (key, value, storeId = 'default', persistent = true) => {
     const store = getOrCreateStore(storeId, persistent);
     writeStateToStore(store, key, value, persistent);
+};
+
+/**
+ * Upsert and remove single entries of a DOM-store map without rewriting it.
+ * @param {string} key - Map key in the store
+ * @param {{ set?: Iterable<[any, any]>, remove?: Iterable<any> }} mutations - Entries to set and keys to remove
+ */
+export const mutateDOMMap = (key, mutations, storeId = 'default', persistent = true) => {
+    const store = getOrCreateStore(storeId, persistent);
+    return writeDOMMapEntries(store, key, mutations, persistent);
 };
 
 export const deleteDOMState = (key, storeId = 'default') => {

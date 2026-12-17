@@ -579,6 +579,51 @@ export const createSelectedShapeContextFromEditor = (editor) => {
         .filter(Boolean);
 };
 
+const INLINE_DATA_URL_PATTERN = /^\s*data:[\w.+-]+\/[\w.+-]+[^,]*,/i;
+const INLINE_BINARY_KEYS = new Set(['imageDataUrl', 'dataUrl', 'imageData', 'blob', 'file']);
+
+/**
+ * Removes inline binary payloads (data URLs, blobs) from a shape context value so
+ * shape context stays plain text and never ships base64 image data to a model.
+ */
+export const stripInlineDataFromShapeValue = (value, seen = new WeakMap()) => {
+    if (typeof value === 'string') {
+        return INLINE_DATA_URL_PATTERN.test(value) ? '[data URL omitted]' : value;
+    }
+
+    if (!value || typeof value !== 'object') {
+        return value;
+    }
+
+    if (typeof Blob !== 'undefined' && value instanceof Blob) {
+        return '[binary data omitted]';
+    }
+
+    if (seen.has(value)) {
+        return seen.get(value);
+    }
+
+    if (Array.isArray(value)) {
+        const sanitizedArray = [];
+        seen.set(value, sanitizedArray);
+        value.forEach((item) => {
+            sanitizedArray.push(stripInlineDataFromShapeValue(item, seen));
+        });
+        return sanitizedArray;
+    }
+
+    const sanitizedObject = {};
+    seen.set(value, sanitizedObject);
+    Object.entries(value).forEach(([key, itemValue]) => {
+        if (INLINE_BINARY_KEYS.has(key)) {
+            return;
+        }
+        sanitizedObject[key] = stripInlineDataFromShapeValue(itemValue, seen);
+    });
+
+    return sanitizedObject;
+};
+
 export const extractShapeContextMetadata = (shapeContext) => {
     const normalizedShapeDescriptors = normalizeAndDedupeShapeDescriptors(shapeContext);
     if (normalizedShapeDescriptors.length < 1) {
@@ -595,9 +640,9 @@ export const extractShapeContextMetadata = (shapeContext) => {
                 y: typeof shapeValue.y === 'number' ? shapeValue.y : null,
                 rotation: typeof shapeValue.rotation === 'number' ? shapeValue.rotation : null,
                 opacity: typeof shapeValue.opacity === 'number' ? shapeValue.opacity : null,
-                imageDataUrl: typeof shapeValue.imageDataUrl === 'string' ? shapeValue.imageDataUrl : null,
-                dataUrl: typeof shapeValue.dataUrl === 'string' ? shapeValue.dataUrl : null,
-                props: shapeValue.props && typeof shapeValue.props === 'object' ? shapeValue.props : {}
+                props: shapeValue.props && typeof shapeValue.props === 'object'
+                    ? stripInlineDataFromShapeValue(shapeValue.props)
+                    : {}
             };
         })
         .filter(Boolean);

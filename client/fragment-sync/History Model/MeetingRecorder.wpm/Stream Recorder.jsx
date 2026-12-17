@@ -1,52 +1,69 @@
 import React from 'react';
-const { useEffect, useRef, useMemo } = React;
+const { useEffect, useRef } = React;
 
 import { useCookieState } from '#CoreHelpers .cookie-store';
-import { useAudioClientStreams, STREAM_KEY as AUDIO_STREAM_KEY } from '#AudioStreamManager .default';
-import { useVideoClientStreams, STREAM_KEY as VIDEO_STREAM_KEY } from '#VideoStreamManager .default';
-import { useScreenClientStreams, STREAM_KEY as SCREEN_STREAM_KEY } from '#ScreenStreamManager .default';
+import { useGlobalEvents } from '#CoreHelpers .global-events';
+import { STREAM_KEY as AUDIO_STREAM_KEY } from '#AudioStreamManager .default';
+import { STREAM_KEY as VIDEO_STREAM_KEY } from '#VideoStreamManager .default';
+import { STREAM_KEY as SCREEN_STREAM_KEY } from '#ScreenStreamManager .default';
 import { useSessionIngest } from '#SessionHistory .default';
 
-function useMediaRecorder({ active, ingest, hasLocalStream, streamKey, ingestType }) {
-    const mediaStreamRef = useRef(null);
-    const ingestStartedRef = useRef(null);
+function useMediaRecorder({ active, ingest, streamKey, ingestType, subscribeEvent }) {
+    const streamRef = useRef(null);
+    const startedRef = useRef(false);
 
     useEffect(() => {
-        if (!ingest || !active || !hasLocalStream) return;
+        if (!ingest || !active) return;
 
-        const runAsync = async () => {
-            mediaStreamRef.current = window.clientStreams?.get(streamKey + webstrate.clientId);
-            if (mediaStreamRef.current?.active) {
-                await ingest.startMediaStream(ingestType, mediaStreamRef.current);
-                ingestStartedRef.current = true;
+        const stop = () => {
+            if (startedRef.current) {
+                ingest?.stopMediaStream(streamRef.current);
             }
+            startedRef.current = false;
+            streamRef.current = null;
         };
 
-        runAsync();
+        const start = (stream) => {
+            if (!stream?.active || streamRef.current) return;
+            streamRef.current = stream;
+            ingest.startMediaStream(ingestType, stream).then(() => {
+                if (streamRef.current === stream) {
+                    startedRef.current = true;
+                } else {
+                    // Stopped while the ingest was starting.
+                    ingest?.stopMediaStream(stream);
+                }
+            }).catch((error) => {
+                if (streamRef.current === stream) streamRef.current = null;
+                console.warn('Stream Recorder: could not start recording:', error?.message ?? error);
+            });
+        };
+
+        const unsubscribeAdded = subscribeEvent('local-stream-added-' + streamKey, (event) => {
+            if (streamRef.current && streamRef.current !== event.stream) stop();
+            start(event.stream);
+        });
+        const unsubscribeRemoved = subscribeEvent('local-stream-removed-' + streamKey, stop);
+
+        // A share that started before this mounted already fired its event.
+        start(window.clientStreams?.get(streamKey + webstrate.clientId));
 
         return () => {
-            if (ingestStartedRef.current) {
-                ingest?.stopMediaStream(mediaStreamRef.current);
-                ingestStartedRef.current = null;
-            }
+            unsubscribeAdded();
+            unsubscribeRemoved();
+            stop();
         };
-    }, [active, hasLocalStream, ingest, ingestType, streamKey]);
+    }, [active, ingest, ingestType, streamKey, subscribeEvent]);
 }
 
 export function Main() {
     const ingest = useSessionIngest();
-    const audioClientStreams = useAudioClientStreams();
-    const videoClientStreams = useVideoClientStreams();
-    const screenClientStreams = useScreenClientStreams();
+    const { subscribeEvent } = useGlobalEvents();
     const [active] = useCookieState('streamRecorderActive', true);
 
-    const hasLocalAudioStream = useMemo(() => audioClientStreams?.has(webstrate.clientId), [audioClientStreams]);
-    const hasLocalVideoStream = useMemo(() => videoClientStreams?.has(webstrate.clientId), [videoClientStreams]);
-    const hasLocalScreenStream = useMemo(() => screenClientStreams?.has(webstrate.clientId), [screenClientStreams]);
-
-    useMediaRecorder({ active, ingest, hasLocalStream: hasLocalAudioStream, streamKey: AUDIO_STREAM_KEY, ingestType: 'user.voice' });
-    useMediaRecorder({ active, ingest, hasLocalStream: hasLocalVideoStream, streamKey: VIDEO_STREAM_KEY, ingestType: 'user.camera' });
-    useMediaRecorder({ active, ingest, hasLocalStream: hasLocalScreenStream, streamKey: SCREEN_STREAM_KEY, ingestType: 'user.screen' });
+    useMediaRecorder({ active, ingest, streamKey: AUDIO_STREAM_KEY, ingestType: 'user.voice', subscribeEvent });
+    useMediaRecorder({ active, ingest, streamKey: VIDEO_STREAM_KEY, ingestType: 'user.camera', subscribeEvent });
+    useMediaRecorder({ active, ingest, streamKey: SCREEN_STREAM_KEY, ingestType: 'user.screen', subscribeEvent });
 
     return <div className="stream-recorder" style={{ display: 'none' }}></div>;
 }

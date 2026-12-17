@@ -211,6 +211,8 @@ Statically imported — a new fragment also needs an import in the listed file:
 
 ### Important Cross-Component Events
 
+Send events between modules and components with `#CoreHelpers .global-events` (`triggerGlobalEvent` / `subscribeGlobalEvent` anywhere, `useGlobalEvents` in React); do not use custom `window.dispatchEvent` events.
+
 - AI sidebar orchestration:
   - `ai-sidebar-create-chat`
   - `ai-sidebar-update-active-chat`
@@ -239,6 +241,8 @@ Statically imported — a new fragment also needs an import in the listed file:
   - `history-session-joined` (transient)
   - `history-model-server` (history server override; empty means the code default)
   - recorder toggles (cookies): `stateRecorderActive`, `interactionRecorderActive`, `streamRecorderActive`, `chatRecorderActive`
+- Stund user (`#StundUser .stund-user`, use instead of reading `webstrate.user` for identity):
+  - `stund-user` (Webstrate cookie; browser cookie when anonymous) with `customName` and `guestId`
 - Stream managers:
   - `client-streams-${streamKey}`
   - `client-names-${streamKey}`
@@ -275,4 +279,4 @@ The active connector and its base URLs are stored in the `ai-connector` and `ai-
 
 - **Architecture**: `ARCHITECTURE.md` — runtime composition, subsystems, persisted state and data flows
 - **Core Helpers**: `Code/Core/CoreHelpers.wpm/README.md` — documentation for the global events system, persisted state hooks, and dynamic components
-- **Fragment Filesystem Sync**: `Codestrates/FragmentFilesystemSync.wpm/README.md` — full synchronization rules
+- **Fragment Filesystem Sync**: `.ffs/README.md` — full synchronization rules

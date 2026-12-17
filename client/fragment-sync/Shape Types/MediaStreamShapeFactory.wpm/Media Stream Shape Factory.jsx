@@ -1,12 +1,28 @@
 import React from 'react';
-const { useEffect, useRef, useMemo } = React;
+const { useEffect, useRef, useMemo, useCallback } = React;
 import { T, useEditor, HTMLContainer, BaseBoxShapeUtil, stopEventPropagation } from 'tldraw';
 
 import { useGlobalEvents } from '#CoreHelpers .global-events';
+import { getClientStream } from '#StreamManager .default';
+import { getStundUser } from '#StundUser .stund-user';
 
 
 
 const DEFAULT_SIZE = 300;
+
+const asMap = (value) => (value instanceof Map ? value : new Map());
+
+// A shape whose streamer has been gone this long is cleared. Longer than a
+// reconnect, which moves the share to a new clientId within seconds.
+const STALE_SHAPE_TIMEOUT_MS = 60000;
+const STALE_SHAPE_CHECK_INTERVAL_MS = 10000;
+
+// One client clears stale shapes so they are not all written at once: the
+// one with the lowest clientId, which every client agrees on.
+const isStaleShapeCleaner = () => {
+    const clientIds = Array.isArray(webstrate.clients) ? webstrate.clients.slice().sort() : [];
+    return clientIds.length > 0 && clientIds[0] === webstrate.clientId;
+};
 
 
 
@@ -46,40 +62,57 @@ export function createMediaStreamShape(config) {
     function MediaStreamComponent({ shape, isEditing }) {
         const editor = useEditor();
         const videoRef = useRef();
+        const playOnClickRef = useRef(null);
         const [startStreamSharing, stopStreamSharing] = config.hooks.useStreamSharing();
-        const clientStreams = config.hooks.useClientStreams();
-        const clientNames = config.hooks.useClientNames();
+        const clientStreams = asMap(config.hooks.useClientStreams());
+        const clientNames = asMap(config.hooks.useClientNames());
         const { subscribeEvent } = useGlobalEvents();
 
-        const updateMediaStream = async () => {
+        const updateMediaStream = useCallback(async () => {
+            const videoElement = videoRef.current;
+            if (!videoElement) return;
             if (!shape.props.client) {
-                videoRef.current.srcObject = null;
+                videoElement.srcObject = null;
                 return;
             }
 
-            const mediaStream = window.clientStreams?.get(config.streamKey + shape.props.client);
-            videoRef.current.srcObject = mediaStream?.active ? mediaStream : null;
+            // Bind the stream even if it is not active yet: remote tracks can
+            // arrive a moment later, and nothing would retry the binding.
+            const mediaStream = getClientStream(config.streamKey, shape.props.client);
+            if (videoElement.srcObject !== mediaStream) {
+                videoElement.srcObject = mediaStream;
+            }
 
-            if (!videoRef.current.srcObject) return;
+            if (!videoElement.srcObject || !videoElement.paused) return;
 
             try {
-                await videoRef.current.play();
+                await videoElement.play();
                 console.log('MediaStreamComponent: video playback started successfully');
             } catch (error) {
+                // One pending click handler per element, however often this runs.
+                if (playOnClickRef.current) return;
                 console.warn('MediaStreamComponent: autoplay failed, will play on user interaction:', error);
 
-                // Add click handler to play video if autoplay fails
                 const playOnClick = async () => {
                     try {
-                        await videoRef.current.play();
-                        document.querySelector('#app-root').removeEventListener('click', playOnClick);
+                        await videoElement.play();
+                        removePlayOnClick();
                     } catch (e) {
                         console.error('MediaStreamComponent: play on click failed:', e);
                     }
                 };
-                document.querySelector('#app-root').addEventListener('click', playOnClick);
+                playOnClickRef.current = playOnClick;
+                document.querySelector('#app-root')?.addEventListener('click', playOnClick);
             }
+        }, [shape.props.client]);
+
+        const removePlayOnClick = () => {
+            if (!playOnClickRef.current) return;
+            document.querySelector('#app-root')?.removeEventListener('click', playOnClickRef.current);
+            playOnClickRef.current = null;
         };
+
+        useEffect(() => removePlayOnClick, []);
 
         useEffect(() => {
             const unsubscribe = subscribeEvent('stream-added-' + config.streamKey, (event) => {
@@ -89,41 +122,94 @@ export function createMediaStreamShape(config) {
                 }
             });
             return () => unsubscribe();
-        }, [subscribeEvent]);
+        }, [subscribeEvent, shape.props.client, updateMediaStream]);
 
+        // Also re-resolve when the shared map changes (e.g. a streamer
+        // reconnected and its entry moved to a new clientId).
         useEffect(() => {
             updateMediaStream();
-        }, [shape.props.client, editor]);
+        }, [updateMediaStream, clientStreams, editor]);
 
+        // The shape is shared, so only the streamer's own page changes its
+        // selection: clear it when the share stops, follow a new clientId
+        // after a reconnect. A missing stream elsewhere just shows the
+        // placeholder instead of clearing the shape for everyone.
         useEffect(() => {
-            if (!shape.props.client) return;
-            if (!clientStreams.has(shape.props.client)) {
-                // Check window.clientStreams as fallback for streams that haven't propagated to DOM state yet
-                const stream = window.clientStreams?.get(config.streamKey + shape.props.client);
-                if (!stream || !stream.active) {
-                    editor.updateShape({
-                        id: shape.id,
-                        type: config.shapeType,
-                        props: {
-                            client: '',
-                            username: ''
-                        }
-                    });
+            const unsubscribeRemoved = subscribeEvent('local-stream-removed-' + config.streamKey, (event) => {
+                if (!shape.props.client || shape.props.client !== event.clientId) return;
+                editor.updateShape({
+                    id: shape.id,
+                    type: config.shapeType,
+                    props: {
+                        client: '',
+                        username: ''
+                    }
+                });
+            });
+            const unsubscribeChanged = subscribeEvent('stream-client-changed-' + config.streamKey, (event) => {
+                if (!shape.props.client || shape.props.client !== event.previousClientId) return;
+                editor.updateShape({
+                    id: shape.id,
+                    type: config.shapeType,
+                    props: {
+                        client: event.clientId
+                    }
+                });
+            });
+            return () => {
+                unsubscribeRemoved();
+                unsubscribeChanged();
+            };
+        }, [subscribeEvent, editor, shape.id, shape.props.client]);
+
+        // Clear the shape once its streamer has left for good: not connected,
+        // not in the shared map and no live stream, for the whole timeout.
+        const clientStreamsRef = useRef(clientStreams);
+        clientStreamsRef.current = clientStreams;
+        useEffect(() => {
+            const clientId = shape.props.client;
+            if (!clientId) return;
+
+            let missingSince = null;
+            const checkStale = () => {
+                const present = (webstrate.clients || []).includes(clientId)
+                    || clientStreamsRef.current.has(clientId)
+                    || getClientStream(config.streamKey, clientId)?.active;
+                if (present) {
+                    missingSince = null;
+                    return;
                 }
-            }
-        }, [clientStreams, shape.props.client]);
+                missingSince ??= Date.now();
+                if (Date.now() - missingSince < STALE_SHAPE_TIMEOUT_MS || !isStaleShapeCleaner()) return;
+
+                console.log('MediaStreamComponent: clearing shape of departed client', clientId);
+                editor.updateShape({
+                    id: shape.id,
+                    type: config.shapeType,
+                    props: {
+                        client: '',
+                        username: ''
+                    }
+                });
+            };
+
+            checkStale();
+            const intervalId = setInterval(checkStale, STALE_SHAPE_CHECK_INTERVAL_MS);
+            return () => clearInterval(intervalId);
+        }, [editor, shape.id, shape.props.client]);
 
 
 
         const startSharingButtonCallback = async () => {
             console.log(`MediaStreamComponent: Starting ${config.labels.streamName} sharing...`);
-            await startStreamSharing();
+            const stream = await startStreamSharing();
+            if (!stream) return;
             editor.updateShape({
                 id: shape.id,
                 type: config.shapeType,
                 props: {
                     client: webstrate.clientId,
-                    username: webstrate.user.displayName || 'Anonymous'
+                    username: getStundUser().displayName
                 }
             });
         };
@@ -135,6 +221,7 @@ export function createMediaStreamShape(config) {
 
         const restartStreamButtonCallback = async () => {
             console.log(`MediaStreamComponent: Restarting ${config.labels.streamName} for client:`, shape.props.client);
+            if (videoRef.current) videoRef.current.srcObject = null;
             updateMediaStream();
         };
 
@@ -149,12 +236,12 @@ export function createMediaStreamShape(config) {
                 onPointerDown={stopEventPropagation}
                 onPointerMove={stopEventPropagation}>
 
-                {shape.props.client !== webstrate.clientId && !clientStreams.has(webstrate.clientId) ? <button className="button primary" onClick={startSharingButtonCallback} onTouchEnd={startSharingButtonCallback} title={config.labels.shareTitle}>
+                {shape.props.client !== webstrate.clientId && !clientStreams.has(webstrate.clientId) ? <button className="button primary" onClick={startSharingButtonCallback} title={config.labels.shareTitle}>
                     <span className="icon material-icons">{config.icons.share}</span>
                     <span>{config.labels.share}</span>
                 </button> : null}
 
-                {shape.props.client === webstrate.clientId ? <button className="button danger" onClick={stopSharingButtonCallback} onTouchEnd={stopSharingButtonCallback} title={config.labels.stopTitle}>
+                {shape.props.client === webstrate.clientId ? <button className="button danger" onClick={stopSharingButtonCallback} title={config.labels.stopTitle}>
                     <span className="icon material-icons">{config.icons.stop}</span>
                     <span>{config.labels.stop}</span>
                 </button> : null}
@@ -165,7 +252,7 @@ export function createMediaStreamShape(config) {
                     )}
                 </div>
                 {shape.props.client ? <>
-                    <button className="button" onClick={restartStreamButtonCallback} onTouchEnd={restartStreamButtonCallback} title={config.labels.restartTitle}>
+                    <button className="button" onClick={restartStreamButtonCallback} title={config.labels.restartTitle}>
                         <span className="icon material-icons">{config.icons.restart}</span>
                         <span>{config.labels.restart}</span>
                     </button>

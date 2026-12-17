@@ -1,6 +1,10 @@
 {
     "description": "A generic stream sharing class for Webstrate servers with stream signaling support.",
-    "dependencies": [],
+    "dependencies": [
+        "#CoreHelpers",
+        "#StundUser",
+        "#SessionHistory"
+    ],
     "assets": [],
-    "version": "0.1.0"
+    "version": "0.2.0"
 }

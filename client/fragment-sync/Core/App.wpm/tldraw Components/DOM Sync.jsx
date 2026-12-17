@@ -4,16 +4,68 @@ import {
     DocumentRecordType,
     InstancePresenceRecordType,
     PageRecordType,
+    atom,
+    computed,
     createPresenceStateDerivation,
     react
 } from 'tldraw';
 import { migrateTldrawStore } from '#App .tldraw-migration';
 import { readLastJsonObject } from '#CoreHelpers .string-utils';
+import { subscribeGlobalEvent } from '#CoreHelpers .global-events';
 
 
 
 const SCHEMA_TAG_NAME = 'tldraw-schema';
 const CANVAS_STATE_REPLACING_EVENT = 'tldraw-canvas-state-replacing';
+
+// tldraw's USER_COLORS (internal to tldraw, so copied here)
+const PRESENCE_COLORS = [
+    '#FF802B',
+    '#EC5E41',
+    '#F2555A',
+    '#F04F88',
+    '#E34BA9',
+    '#BD54C6',
+    '#9D5BD2',
+    '#7B66DC',
+    '#02B1CC',
+    '#11B3A3',
+    '#39B178',
+    '#55B467'
+];
+
+
+
+function hashString(value) {
+    let hash = 0;
+    for (let i = 0; i < value.length; i++) {
+        hash = (hash * 31 + value.charCodeAt(i)) | 0;
+    }
+    return Math.abs(hash);
+}
+
+// Picks a cursor color that no other user currently present on the canvas uses.
+// Tabs of the same user share the color of that user's existing presence.
+function pickPresenceColor(store, ownPresenceId, ownUserId, preferredColor) {
+    const usedColors = new Set();
+    let ownUserColor = null;
+
+    store.allRecords().forEach((record) => {
+        if (record.typeName !== 'instance_presence' || record.id === ownPresenceId) return;
+        if (record.userId === ownUserId) {
+            ownUserColor = ownUserColor || record.color;
+        } else if (record.color) {
+            usedColors.add(record.color);
+        }
+    });
+
+    if (ownUserColor && !usedColors.has(ownUserColor)) return ownUserColor;
+    if (preferredColor && PRESENCE_COLORS.includes(preferredColor) && !usedColors.has(preferredColor)) {
+        return preferredColor;
+    }
+    const freeColor = PRESENCE_COLORS.find((color) => !usedColors.has(color));
+    return freeColor || PRESENCE_COLORS[hashString(ownUserId || '') % PRESENCE_COLORS.length];
+}
 
 
 
@@ -303,10 +355,7 @@ export function useDOMSync({ store, node }) {
                 isReplacingCanvasState = true;
                 stopObserver({ processPending: false });
             };
-            window.addEventListener(CANVAS_STATE_REPLACING_EVENT, canvasStateReplacingHandler);
-            cleanups.push(() => {
-                window.removeEventListener(CANVAS_STATE_REPLACING_EVENT, canvasStateReplacingHandler);
-            });
+            cleanups.push(subscribeGlobalEvent(CANVAS_STATE_REPLACING_EVENT, canvasStateReplacingHandler));
 
             cleanups.push(store.listen(function syncTldrawToDOM({ changes }) {
                 if (isReplacingCanvasState) return;
@@ -329,7 +378,19 @@ export function useDOMSync({ store, node }) {
 
             const clientPresenceId = InstancePresenceRecordType.createId(webstrate.clientId);
             const currentUser = store.props.users.currentUser;
-            const reactivePresence = createPresenceStateDerivation(currentUser, {
+            const getOwnUserId = () => currentUser.get()?.id || '';
+            const choosePresenceColor = () => pickPresenceColor(
+                store,
+                clientPresenceId,
+                getOwnUserId(),
+                currentUser.get()?.color
+            );
+            const presenceColor = atom('presence color', choosePresenceColor());
+            const presenceUser = computed('presence user', () => {
+                const user = currentUser.get();
+                return user ? { ...user, color: presenceColor.get() } : null;
+            });
+            const reactivePresence = createPresenceStateDerivation(presenceUser, {
                 instanceId: clientPresenceId
             })(store);
             cleanups.push(react('sync presence to webstrates', () => {
@@ -346,6 +407,14 @@ export function useDOMSync({ store, node }) {
                 store.mergeRemoteChanges(() => {
                     store.put([message]);
                 });
+
+                // On a color collision with another user, the user with the lower ID keeps the color.
+                const ownUserId = getOwnUserId();
+                if (message.color === presenceColor.get()
+                    && message.userId !== ownUserId
+                    && message.userId < ownUserId) {
+                    presenceColor.set(choosePresenceColor());
+                }
             };
             node.webstrate.on('signal', signalHandler);
             cleanups.push(() => node.webstrate.off('signal', signalHandler));

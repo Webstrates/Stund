@@ -13,15 +13,6 @@ const parseDataUrlMimeType = (dataUrl) => {
     return mimeMatch?.[1] || DEFAULT_IMAGE_MIME_TYPE;
 };
 
-const blobToDataUrl = (blob) => {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(new Error('Failed to read image blob'));
-        reader.readAsDataURL(blob);
-    });
-};
-
 const base64ToBlob = (base64, mimeType = DEFAULT_IMAGE_MIME_TYPE) => {
     if (typeof base64 !== 'string' || !base64.trim()) {
         throw new Error('Base64 image data must be a non-empty string');
@@ -72,6 +63,38 @@ const cloneJSONValue = (value) => {
     } catch (error) {
         return null;
     }
+};
+
+const INLINE_DATA_URL_PATTERN = /^\s*data:[\w.+-]+\/[\w.+-]+[^,]*,/i;
+const INLINE_BINARY_KEYS = new Set(['imageDataUrl', 'dataUrl', 'imageData', 'blob', 'file']);
+
+// Shape context sent as text must never contain base64 payloads; images travel as attachments instead.
+const stripInlineData = (value) => {
+    if (typeof value === 'string') {
+        return INLINE_DATA_URL_PATTERN.test(value) ? '[data URL omitted]' : value;
+    }
+
+    if (!value || typeof value !== 'object') {
+        return value;
+    }
+
+    if (value instanceof Blob) {
+        return '[binary data omitted]';
+    }
+
+    if (Array.isArray(value)) {
+        return value.map((item) => stripInlineData(item));
+    }
+
+    const sanitizedObject = {};
+    Object.entries(value).forEach(([key, itemValue]) => {
+        if (INLINE_BINARY_KEYS.has(key)) {
+            return;
+        }
+        sanitizedObject[key] = stripInlineData(itemValue);
+    });
+
+    return sanitizedObject;
 };
 
 const assertSingleShapeValue = (value) => {
@@ -355,7 +378,7 @@ export class shape {
         const valueForPrompt = {
             type: 'shape',
             ...mapShapeToMetadata(normalizedShape.shape, normalizedShape.shapeRef, normalizedShape.imageAttachment),
-            shape: normalizedShape.shape
+            shape: stripInlineData(normalizedShape.shape)
         };
 
         const attachments = normalizedShape.imageAttachment?.blob instanceof Blob
@@ -383,15 +406,8 @@ export class shape {
 
     static async getValueFromJSON(value) {
         assertSingleShapeValue(value);
-        const normalizedShape = await shape.normalizeForPrompt(value, {
-            paramName: 'shape',
-            paramIndex: 0
-        });
-
-        const mappedShape = cloneJSONValue(normalizedShape.shape) || normalizedShape.shape;
-        if (normalizedShape.imageAttachment?.blob instanceof Blob) {
-            mappedShape.imageDataUrl = await blobToDataUrl(normalizedShape.imageAttachment.blob);
-        }
-        return mappedShape;
+        // Image data is resolved on demand from the canvas (asset or screenshot) when the shape
+        // is passed to a model, so the returned shape stays free of inline image payloads.
+        return stripInlineData(normalizeSingleShapeEntry(value, 0));
     }
 }

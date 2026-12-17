@@ -352,7 +352,7 @@ function ChatEntry({ entry, type, menuOverlay, imagePreviews = [], durationMs = 
                 ))}
             </div>}
             <div className="tagline">
-                <div className="author">{entry.author || ''}</div>
+                <div className="author" title={entry.author || ''}>{entry.authorName || entry.author || ''}</div>
                 <div className="timestamp" title={timestampTitle}>
                     {entry.timestamp || ''}
                     {entry.timestamp && durationMs !== null && ` · ${formatReplyDuration(durationMs)}`}
@@ -566,6 +566,7 @@ function ChatExportButton({ entries, entryImagePreviews = {} }) {
                     type: sanitizedEntry.type,
                     content: sanitizedEntry.content || '',
                     author: sanitizedEntry.author || '',
+                    authorName: sanitizedEntry.authorName || sanitizedEntry.author || '',
                     timestampIso: sanitizedEntry.timestampIso || null,
                     timestampEpoch: sanitizedEntry.timestampEpoch || null,
                     progress: sanitizedEntry.progress || [],

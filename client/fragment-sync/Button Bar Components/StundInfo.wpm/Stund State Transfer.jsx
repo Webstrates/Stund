@@ -1,6 +1,7 @@
 import { zipSync, unzipSync, strFromU8, strToU8 } from 'fflate';
 import { setDOMState } from '#CoreHelpers .dom-store';
 import { safeJsonParse, readLastJsonObject } from '#CoreHelpers .string-utils';
+import { triggerGlobalEvent } from '#CoreHelpers .global-events';
 import {
     DEFAULT_SESSION_HISTORY_SERVER,
     normalizeSessionHistoryServerUrl
@@ -645,7 +646,7 @@ function applyCanvasRecords(records, schema = null) {
         fragment.appendChild(recordElement);
     });
 
-    window.dispatchEvent(new Event(CANVAS_STATE_REPLACING_EVENT));
+    triggerGlobalEvent(CANVAS_STATE_REPLACING_EVENT);
     canvasElement.replaceChildren(fragment);
     setDOMState(CANVAS_RELOAD_COUNTER_KEY, crypto.randomUUID(), DEFAULT_STORE_ID, false);
 

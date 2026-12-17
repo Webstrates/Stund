@@ -1,7 +1,7 @@
 import { CanvasExpert } from '#canvas-expert-slop';
 import { HistoryModelExpert } from '#history-model-expert-slop';
 import { getDOMStore, setDOMState } from '#CoreHelpers .dom-store';
-import { createFragmentHarness, harnessToolSchemas } from '#Agents .harness-helpers';
+import { createFragmentHarness, getSourceRevision, harnessToolSchemas } from '#Agents .harness-helpers';
 
 
 
@@ -57,7 +57,12 @@ export class WidgetExpert {
         return widgetHarness.applyFragmentPatch(request);
     }
 
-    getWidgetNameMapFromCanvas() {
+    isPlaceholderSource(source) {
+        // Matches the skeleton source that new widget shapes are created with (see Widget Shape.jsx)
+        return source.includes('v1: Widget created') && source.includes('>New Widget</div>');
+    }
+
+    async getWidgetsFromCanvas() {
         const sourceFragmentIds = [];
         for (const shape of window.tldrawEditor.getCurrentPageShapes() || []) {
             const sourceFragmentId = shape?.props?.sourceFragmentId?.trim() || '';
@@ -68,7 +73,7 @@ export class WidgetExpert {
         }
 
         const ids = this.normalizeWidgetFragmentIds(sourceFragmentIds);
-        const nameMap = {};
+        const widgets = {};
         for (const id of ids) {
             let fragment;
             try {
@@ -76,11 +81,15 @@ export class WidgetExpert {
             } catch (error) {
                 continue;
             }
-            const name = fragment.element.getAttribute('name') || 'Untitled Widget';
-            nameMap[id] = name;
+            const source = typeof fragment.raw === 'string' ? fragment.raw : '';
+            widgets[id] = {
+                name: fragment.element.getAttribute('name') || 'Untitled Widget',
+                revision: await getSourceRevision(source),
+                isPlaceholder: this.isPlaceholderSource(source)
+            };
         }
 
-        return nameMap;
+        return widgets;
     }
 
 
@@ -200,13 +209,13 @@ export class WidgetExpert {
 
 
 
-    getBaseContext() {
-        const widgetNameMap = this.getWidgetNameMapFromCanvas();
-        return { widgetNameMap };
+    async getBaseContext() {
+        const widgets = await this.getWidgetsFromCanvas();
+        return { widgets };
     }
 
     async ask(prompt, shapeContext = []) {
-        const baseContext = this.getBaseContext();
+        const baseContext = await this.getBaseContext();
 
         const reply = await this.widgetSlop(
             prompt,
@@ -255,12 +264,12 @@ export class WidgetExpert {
                     type: 'object',
                     description: 'Base context for this expert call.',
                     properties: {
-                        widgetNameMap: {
+                        widgets: {
                             type: 'object',
-                            description: 'The widget name map. Keys are fragment IDs and values are widget names.'
+                            description: 'The widgets on the canvas. Keys are fragment IDs and values are objects with name, current source revision, and isPlaceholder.'
                         }
                     },
-                    required: ['widgetNameMap']
+                    required: ['widgets']
                 }
             },
             required: ['prompt', 'shapeContext', 'baseContext'],
@@ -291,6 +300,7 @@ export class WidgetExpert {
 
 You help users understand and modify widgets on the canvas. Widgets are interactive React components defined by source code that can display dynamic content, visualizations, and interactive elements.
 
+
 ## Input
 
 ### prompt
@@ -306,7 +316,7 @@ You may also receive a "shapeContext" argument with one or more canvas shapes re
 
 ### baseContext
 
-You also receive a "baseContext" object with a widgetNameMap: A mapping of widget fragment IDs to their current names on the canvas, which can help you identify widgets when users refer to them by name.
+You also receive a "baseContext" object with "widgets": a mapping of widget fragment IDs on the canvas to their current name, source revision, and isPlaceholder flag. Use it to identify widgets when users refer to them by name. isPlaceholder=true means the widget still contains the unchanged skeleton code of a newly created widget.
 
 
 ## Output
@@ -334,6 +344,8 @@ You also receive a "baseContext" object with a widgetNameMap: A mapping of widge
 - If the widget source is invalid JSX, explain the issue in simple terms
 - Always ensure "export function Widget" is present
 - Handle missing keys in lists, hook rule violations, and cleanup functions properly
+- If you cannot identify the target widget from shapeContext or baseContext, say so instead of searching for it
+- Never return an empty reply; if you cannot complete the request, explain briefly what is blocking you
 
 
 ## Tools
@@ -355,7 +367,7 @@ Discover source IDs, names, and revisions with {"request":{}} or {"request":{"na
 
 #### searchWidgetSource
 
-Locate code with {"request":{"ids":["<widget-fragment-id>"],"pattern":"<text to find>"}}; mode='regex' inside request supports combined patterns.
+Locate code with {"request":{"ids":["<widget-fragment-id>"],"pattern":"<text to find>"}}; mode='regex' inside request supports combined patterns. contextLines must be between 0 and 10.
 
 #### readWidgetSource
 
@@ -376,7 +388,13 @@ Use {"request":{"id":"<widget-fragment-id>"}} for validation-only checks; writes
 
 #### writeWidgetSource
 
-Write the entire source with {"request":{"id":"<widget-fragment-id>","source":"<complete source>","expectedRevision":"<revision from read/list>"}}, using the read/list revision.
+Write the entire source with {"request":{"id":"<widget-fragment-id>","source":"<complete source>","expectedRevision":"<revision>"}}, using the revision from baseContext or a previous read/list.
+
+### Creating vs. Changing Widgets
+
+- Creating a new widget (the target has isPlaceholder=true or the user asks for a new widget in it): do not read or search any widget source. Write the complete source directly with writeWidgetSource using the revision from baseContext, then set a fitting name
+- Changing an existing widget: read the relevant parts of the target widget, then edit it
+- Only read other widgets when the user asks to reuse or combine their functionality; the APIs below are complete, so other widgets are not needed as examples
 
 ### getWidgetState / updateWidgetState
 
@@ -615,12 +633,13 @@ Response: "Added a counter button to the widget. Click it to increment the count
 
 ## Example 3: "Create a bar chart showing meeting speaker times"
 
-Thinking: User wants a Vega-Lite visualization with meeting data.
-Action: Call getEventTypes to find transcription evnts and then getEventTypeSchema to understand transcript event structure.
+Thinking: User wants a new Vega-Lite visualization with meeting data in the selected placeholder widget, so I write it directly without reading any widget source.
+Action: Call getEventTypes to find transcription events and then getEventTypeSchema to understand transcript event structure.
 Reply (getEventTypeSchema): Schema with speaker, duration fields.
 Action: Create widget code using VegaLite and useSessionModel.
-Action: Read the initial widget revision, then call writeWidgetSource with request={id: target widget fragment id, source: visualization code, expectedRevision: read revision}.
+Action: Call writeWidgetSource with request={id: target widget fragment id, source: visualization code, expectedRevision: revision from baseContext}.
 Reply (writeWidgetSource): Confirmation of write and validation.
+Action: Call updateWidgetName with the widget id and "Speaker Times".
 Response: "Created a bar chart showing speaking time for each participant."
 
 

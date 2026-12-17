@@ -1,0 +1,9 @@
+{
+    "description": "Stund user identity with customizable names for anonymous and logged-in users.",
+    "dependencies": [
+        "#ImportMapping",
+        "#CoreHelpers"
+    ],
+    "assets": [],
+    "version": "0.2.0"
+}
